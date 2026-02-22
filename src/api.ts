@@ -1,10 +1,11 @@
 import { FetchParameters } from './api-types';
-import { TwitterAuth } from './auth';
+import { TwitterAuth, TwitterGuestAuth } from './auth';
 import { ApiError } from './errors';
 import { Platform, PlatformExtensions } from './platform';
 import { updateCookieJar } from './requests';
 import { Headers } from 'headers-polyfill';
 import debug from 'debug';
+import { generateTransactionId } from './xctxid';
 
 const log = debug('twitter-scraper:api');
 
@@ -32,6 +33,13 @@ export interface FetchTransformOptions {
 export const bearerToken =
   'AAAAAAAAAAAAAAAAAAAAAFQODgEAAAAAVHTp76lzh3rFzcHbmHVvQxYYpTw%3DckAlMINMjmCwxUcaXbAN4XqJVdgMJaHqNOFgPMK0zN1qLqLQCF';
 
+export const bearerToken2 =
+  'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+
+// Re-exported from chrome-fingerprint.ts — see that file for all Chrome
+// version-dependent constants that must be updated together.
+export { CHROME_USER_AGENT, CHROME_SEC_CH_UA } from './chrome-fingerprint';
+
 export async function jitter(maxMs: number): Promise<void> {
   const jitter = Math.random() * maxMs;
   await new Promise((resolve) => setTimeout(resolve, jitter));
@@ -50,6 +58,9 @@ export type RequestApiResult<T> =
  * @param url - The URL to send the request to.
  * @param auth - The instance of {@link TwitterAuth} that will be used to authorize this request.
  * @param method - The HTTP method used when sending this request.
+ * @param platform - The platform extensions to use.
+ * @param headers - The headers to include in the request.
+ * @param bearerTokenOverride - Optional bearer token to use instead of the default one.
  * @param body - The request payload.
  */
 export async function requestApi<T>(
@@ -59,13 +70,26 @@ export async function requestApi<T>(
   platform: PlatformExtensions = new Platform(),
   headers: Headers = new Headers(),
   body?: object,
+  bearerTokenOverride?: string,
 ): Promise<RequestApiResult<T>> {
   log(`Making ${method} request to ${url}`);
 
-  await auth.installTo(headers, url);
+  await auth.installTo(headers, url, bearerTokenOverride);
   await platform.randomizeCiphers();
   if(method == 'POST'){
     headers.set('Content-Type', 'application/json');
+  }
+
+  if (
+    auth instanceof TwitterGuestAuth &&
+    auth.options?.experimental?.xClientTransactionId
+  ) {
+    const transactionId = await generateTransactionId(
+      url,
+      auth.fetch.bind(auth),
+      method,
+    );
+    headers.set('x-client-transaction-id', transactionId);
   }
 
   let res: Response;
@@ -89,7 +113,7 @@ export async function requestApi<T>(
 
       return {
         success: false,
-        err: new Error('Failed to perform request.'),
+        err,
       };
     }
 
@@ -111,12 +135,23 @@ export async function requestApi<T>(
     };
   }
 
-  const value: T = await res.json();
+  const value: T = await flexParseJson(res);
   if (res.headers.get('x-rate-limit-incoming') == '0') {
     auth.deleteToken();
     return { success: true, value };
   } else {
     return { success: true, value };
+  }
+}
+
+export async function flexParseJson<T>(res: Response): Promise<T> {
+  try {
+    return await res.json();
+  } catch {
+    log('Failed to parse response as JSON, trying text parse...');
+    const text = await res.text();
+    log('Response text:', text);
+    return JSON.parse(text);
   }
 }
 
