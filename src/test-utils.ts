@@ -16,7 +16,7 @@ export interface ScraperTestOptions {
 }
 
 export async function getScraper(
-  options: Partial<ScraperTestOptions> = { authMethod: 'password' },
+  options: Partial<ScraperTestOptions> = { authMethod: 'cookies' },
 ) {
   const username = process.env['TWITTER_USERNAME'];
   const password = process.env['TWITTER_PASSWORD'];

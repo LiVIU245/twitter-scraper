@@ -1406,7 +1406,7 @@ async function jitter(maxMs) {
   const jitter2 = Math.random() * maxMs;
   await new Promise((resolve) => setTimeout(resolve, jitter2));
 }
-async function requestApi(url, auth, method = "GET", platform = new Platform(), headers = new headersPolyfill.Headers(), body, bearerTokenOverride) {
+async function requestApi(url, auth, method = "GET", platform = new Platform(), headers = new headersPolyfill.Headers(), bearerTokenOverride, body) {
   log$3(`Making ${method} request to ${url}`);
   await auth.installTo(headers, url, bearerTokenOverride);
   await platform.randomizeCiphers();
@@ -3735,6 +3735,7 @@ async function sendDM(params, auth) {
     "POST",
     new Platform(),
     new headersPolyfill.Headers(),
+    bearerToken2,
     body
   );
   if (!res.success) {

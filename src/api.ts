@@ -69,8 +69,8 @@ export async function requestApi<T>(
   method: 'GET' | 'POST' = 'GET',
   platform: PlatformExtensions = new Platform(),
   headers: Headers = new Headers(),
-  body?: object,
   bearerTokenOverride?: string,
+  body?: object,
 ): Promise<RequestApiResult<T>> {
   log(`Making ${method} request to ${url}`);
 

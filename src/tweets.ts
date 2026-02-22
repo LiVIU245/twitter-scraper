@@ -444,18 +444,18 @@ export async function getTweetReplies(
   const tweetDetailRequest = apiRequestFactory.createTweetDetailRequest();
   tweetDetailRequest.variables.focalTweetId = id;
 
-  let repliesAll: Replier[] = []
-  let loop: boolean = true
-  let cursor: string | undefined = undefined
+  let repliesAll: Replier[] = [];
+  let loop = true;
+  let cursor: string | undefined = undefined;
 
-  while(loop){
-    if(cursor){
+  while (loop) {
+    if (cursor) {
       tweetDetailRequest.variables.cursor = cursor;
     }
 
     const res = await requestApi<ThreadedConversation>(
-        tweetDetailRequest.toRequestUrl(),
-        auth,
+      tweetDetailRequest.toRequestUrl(),
+      auth,
     );
 
     if (!res.success) {
@@ -468,7 +468,7 @@ export async function getTweetReplies(
 
     const {next,tweets,previous} = await parseThreadedConversationReplies(res.value);
     if(!next){
-      repliesAll = [...repliesAll,...tweets];
+      repliesAll = [...repliesAll, ...tweets];
       loop = false;
       break;
     }
@@ -479,7 +479,7 @@ export async function getTweetReplies(
     }
 
     cursor = next;
-    repliesAll = [...repliesAll,...tweets];
+    repliesAll = [...repliesAll, ...tweets];
   }
 
   return repliesAll;

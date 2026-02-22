@@ -1,4 +1,4 @@
-import {addApiFeatures, requestApi, RequestApiResult} from './api';
+import {addApiFeatures, bearerToken2, requestApi, RequestApiResult} from './api';
 import { Headers } from 'headers-polyfill';
 import { TwitterAuth } from './auth';
 import { apiRequestFactory } from './api-data';
@@ -50,6 +50,7 @@ export async function sendDM(
       'POST',
       new Platform(),
       new Headers(),
+    bearerToken2,
       body
   );
 
