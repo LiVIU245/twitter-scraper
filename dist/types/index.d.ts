@@ -544,6 +544,77 @@ interface DmCursorOptions {
     minId?: string;
 }
 
+/**
+ * XChat private key recovery. The user's two P-256 private keys (ECDH and
+ * ECDSA) are backed up as a 64-byte secret in Juicebox, X's PIN-protected key
+ * store. Recovering the secret with the user's XChat PIN yields the two
+ * 32-byte private scalars directly; each is paired with the corresponding
+ * public key from GetPublicKeysQuery to rebuild the CryptoKeys.
+ */
+interface XChatPublicKeysResponse {
+    data?: {
+        user_results_by_rest_ids?: Array<{
+            rest_id: string;
+            result?: {
+                get_public_keys?: {
+                    is_managed_pin_user: boolean;
+                    public_keys_with_token_map?: Array<{
+                        public_key_with_metadata: {
+                            public_key: {
+                                public_key: string;
+                                signing_public_key?: string;
+                            };
+                            version: string;
+                        };
+                        token_map: {
+                            key_store_token_map_json: string;
+                            token_map: Array<{
+                                key: string;
+                                value: {
+                                    address: string;
+                                    token: string;
+                                };
+                            }>;
+                        };
+                    }>;
+                };
+            };
+        }>;
+    };
+}
+declare global {
+    var JuiceboxGetAuthToken: ((realmId: Uint8Array) => Promise<string>) | undefined;
+}
+
+interface DmPermission {
+    userId: string;
+    canDm: boolean;
+    canCall: boolean;
+    canCallP2p: boolean;
+    errorCode?: string;
+}
+interface XChatSendMessageResponse {
+    data?: {
+        xchat_send_create_message_event?: {
+            __typename: string;
+            encoded_message_event?: string;
+        };
+    };
+}
+interface XChatUnlockResult {
+    userId: string;
+    keyVersion: string;
+}
+/**
+ * X accepted the request but rejected the message: the response event holds a
+ * failure code instead of the stored message, so nothing was delivered.
+ */
+declare class XChatSendError extends Error {
+    readonly code: number;
+    readonly conversationId: string;
+    constructor(code: number, conversationId: string);
+}
+
 interface Mention {
     id: string;
     username?: string;
@@ -766,30 +837,6 @@ declare enum SearchMode {
     Photos = 2,
     Videos = 3,
     Users = 4
-}
-
-declare global {
-    var JuiceboxGetAuthToken: ((realmId: Uint8Array) => Promise<string>) | undefined;
-}
-
-interface DmPermission {
-    userId: string;
-    canDm: boolean;
-    canCall: boolean;
-    canCallP2p: boolean;
-    errorCode?: string;
-}
-interface XChatSendMessageResponse {
-    data?: {
-        xchat_send_create_message_event?: {
-            __typename: string;
-            encoded_message_event?: string;
-        };
-    };
-}
-interface XChatUnlockResult {
-    userId: string;
-    keyVersion: string;
 }
 
 interface ScraperOptions {
@@ -1077,6 +1124,14 @@ declare class Scraper {
      */
     generateXChatToken(authIndex: number): Promise<string | null>;
     /**
+     * Fetches the XChat public keys of the given users. The response also holds
+     * Juicebox recovery tokens for each key: don't log or share it unfiltered.
+     * @param userIds The IDs of the users.
+     * @param authIndex The Index of the auth to use.
+     * @returns The raw response, or `null` if it was empty.
+     */
+    getXChatPublicKeys(userIds: string[], authIndex: number): Promise<XChatPublicKeysResponse | null>;
+    /**
      * Unlocks XChat for the authenticated account by recovering its private keys
      * with the XChat PIN. Required before {@link sendXChatDM}. The PIN is never
      * stored; the recovered keys stay in memory for this auth instance.
@@ -1086,12 +1141,13 @@ declare class Scraper {
      */
     unlockXChat(pin: string, authIndex: number): Promise<XChatUnlockResult>;
     /**
-     * Sends an end-to-end encrypted XChat direct message in an existing
-     * conversation. On the first call for an auth instance, `params.pin` is used
+     * Sends an XChat direct message, starting a plaintext message request when
+     * the conversation has no encryption key and using end-to-end encryption
+     * otherwise. On the first call for an auth instance, `params.pin` is used
      * to unlock XChat (see {@link unlockXChat}); later calls don't need it.
      * @param params The conversation id, the message text, and optionally the XChat PIN.
      * @param authIndex The Index of the auth to use.
-     * @returns The send response, or `null` if the conversation context was unavailable.
+     * @returns The send response, or `null` if the response was empty or the sender's conversation key was unavailable.
      */
     sendXChatDM(params: {
         conversationId: string;
@@ -1184,4 +1240,4 @@ declare class Scraper {
     private handleResponse;
 }
 
-export { ApiError, AuthenticationError, type BrowserProfile, type DmConversation, type DmConversationResponse, type DmConversationTimeline, type DmInbox, type DmInboxResponse, type DmInboxTimelines, type DmMessage, type DmMessageData, type DmMessageEntities, type DmMessageEntry, type DmMessageUrl, type DmParticipant, type DmReaction, type DmStatus, type DmTimelineState, type DmWelcomeMessage, ErrorRateLimitStrategy, type FetchParameters, type FetchTransformOptions, type FlowSubtaskHandler, type FlowSubtaskHandlerApi, type FlowTokenResult, type FlowTokenResultError, type FlowTokenResultSuccess, type Mention, type Photo, type PlaceRaw, type Profile, type QueryProfilesResponse, type QueryTweetsResponse, type RateLimitEvent, type RateLimitStrategy, Scraper, type ScraperOptions, SearchMode, type Tweet, type TweetQuery, type TwitterApiErrorExtensions, type TwitterApiErrorPosition, type TwitterApiErrorRaw, type TwitterApiErrorTraceInfo, type TwitterUserAuthCredentials, type TwitterUserAuthFlowInitRequest, type TwitterUserAuthFlowRequest, type TwitterUserAuthFlowResponse, type TwitterUserAuthFlowSubtaskRequest, type Video, WaitingRateLimitStrategy, randomizeBrowserProfile };
+export { ApiError, AuthenticationError, type BrowserProfile, type DmConversation, type DmConversationResponse, type DmConversationTimeline, type DmInbox, type DmInboxResponse, type DmInboxTimelines, type DmMessage, type DmMessageData, type DmMessageEntities, type DmMessageEntry, type DmMessageUrl, type DmParticipant, type DmReaction, type DmStatus, type DmTimelineState, type DmWelcomeMessage, ErrorRateLimitStrategy, type FetchParameters, type FetchTransformOptions, type FlowSubtaskHandler, type FlowSubtaskHandlerApi, type FlowTokenResult, type FlowTokenResultError, type FlowTokenResultSuccess, type Mention, type Photo, type PlaceRaw, type Profile, type QueryProfilesResponse, type QueryTweetsResponse, type RateLimitEvent, type RateLimitStrategy, Scraper, type ScraperOptions, SearchMode, type Tweet, type TweetQuery, type TwitterApiErrorExtensions, type TwitterApiErrorPosition, type TwitterApiErrorRaw, type TwitterApiErrorTraceInfo, type TwitterUserAuthCredentials, type TwitterUserAuthFlowInitRequest, type TwitterUserAuthFlowRequest, type TwitterUserAuthFlowResponse, type TwitterUserAuthFlowSubtaskRequest, type Video, WaitingRateLimitStrategy, XChatSendError, randomizeBrowserProfile };

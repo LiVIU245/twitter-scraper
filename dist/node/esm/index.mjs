@@ -1,18 +1,70 @@
-import debug from 'debug';
 import { Cookie, CookieJar } from 'tough-cookie';
 import setCookie from 'set-cookie-parser';
+import debug from 'debug';
 import { Headers } from 'headers-polyfill';
 import fetch from 'cross-fetch';
-import { Type } from '@sinclair/typebox';
-import { Check } from '@sinclair/typebox/value';
-import * as OTPAuth from 'otpauth';
 import stringify from 'json-stable-stringify';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createECDH, randomBytes, createHash, randomUUID } from 'node:crypto';
 import sodium from 'libsodium-wrappers';
+import { Type } from '@sinclair/typebox';
+import { Check } from '@sinclair/typebox/value';
+import * as OTPAuth from 'otpauth';
 import initCycleTLS from 'cycletls';
 import tls from 'node:tls';
+
+const log$9 = debug("twitter-scraper:requests");
+async function updateCookieJar(cookieJar, headers) {
+  let setCookieHeaders = [];
+  if (typeof headers.getSetCookie === "function") {
+    setCookieHeaders = headers.getSetCookie();
+  } else {
+    const setCookieHeader = headers.get("set-cookie");
+    if (setCookieHeader) {
+      setCookieHeaders = setCookie.splitCookiesString(setCookieHeader);
+    }
+  }
+  if (setCookieHeaders.length > 0) {
+    for (const cookieStr of setCookieHeaders) {
+      const cookie = Cookie.parse(cookieStr);
+      if (!cookie) {
+        log$9(`Failed to parse cookie: ${cookieStr.substring(0, 100)}`);
+        continue;
+      }
+      if (cookie.maxAge === 0 || cookie.expires && cookie.expires < /* @__PURE__ */ new Date()) {
+        if (cookie.key === "ct0") {
+          log$9(`Skipping deletion of ct0 cookie (Max-Age=0)`);
+        }
+        continue;
+      }
+      try {
+        const url = `${cookie.secure ? "https" : "http"}://${cookie.domain}${cookie.path}`;
+        await cookieJar.setCookie(cookie, url);
+        if (cookie.key === "ct0") {
+          log$9(
+            `Successfully set ct0 cookie with value: ${cookie.value.substring(
+              0,
+              20
+            )}...`
+          );
+        }
+      } catch (err) {
+        log$9(`Failed to set cookie ${cookie.key}: ${err}`);
+        if (cookie.key === "ct0") {
+          log$9(`FAILED to set ct0 cookie! Error: ${err}`);
+        }
+      }
+    }
+  } else if (typeof document !== "undefined") {
+    for (const cookie of document.cookie.split(";")) {
+      const hardCookie = Cookie.parse(cookie);
+      if (hardCookie) {
+        await cookieJar.setCookie(hardCookie, document.location.toString());
+      }
+    }
+  }
+}
 
 class ApiError extends Error {
   constructor(response, data) {
@@ -55,13 +107,13 @@ class AuthenticationError extends Error {
   }
 }
 
-const log$9 = debug("twitter-scraper:rate-limit");
+const log$8 = debug("twitter-scraper:rate-limit");
 class WaitingRateLimitStrategy {
   async onRateLimit({ response: res }) {
     const xRateLimitLimit = res.headers.get("x-rate-limit-limit");
     const xRateLimitRemaining = res.headers.get("x-rate-limit-remaining");
     const xRateLimitReset = res.headers.get("x-rate-limit-reset");
-    log$9(
+    log$8(
       `Rate limit event: limit=${xRateLimitLimit}, remaining=${xRateLimitRemaining}, reset=${xRateLimitReset}`
     );
     if (xRateLimitRemaining == "0" && xRateLimitReset) {
@@ -77,7 +129,1580 @@ class ErrorRateLimitStrategy {
   }
 }
 
-const log$8 = debug("twitter-scraper:castle");
+const log$7 = debug("twitter-scraper:xpff");
+let isoCrypto = null;
+async function getCrypto() {
+  if (isoCrypto != null) {
+    return isoCrypto;
+  }
+  if (typeof crypto === "undefined") {
+    log$7("Global crypto is undefined, importing from crypto module...");
+    const { webcrypto } = await import('crypto');
+    isoCrypto = webcrypto;
+    return webcrypto;
+  }
+  isoCrypto = crypto;
+  return crypto;
+}
+async function sha256$1(message) {
+  const msgBuffer = new TextEncoder().encode(message);
+  const crypto2 = await getCrypto();
+  const hashBuffer = await crypto2.subtle.digest("SHA-256", msgBuffer);
+  return new Uint8Array(hashBuffer);
+}
+function buf2hex(buffer) {
+  return [...new Uint8Array(buffer)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+class XPFFHeaderGenerator {
+  constructor(seed) {
+    this.seed = seed;
+  }
+  async deriveKey(guestId) {
+    const combined = `${this.seed}${guestId}`;
+    const result = await sha256$1(combined);
+    return result;
+  }
+  async generateHeader(plaintext, guestId) {
+    log$7(`Generating XPFF key for guest ID: ${guestId}`);
+    const key = await this.deriveKey(guestId);
+    const crypto2 = await getCrypto();
+    const nonce = crypto2.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto2.subtle.importKey(
+      "raw",
+      key,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"]
+    );
+    const encrypted = await crypto2.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: nonce
+      },
+      cipher,
+      new TextEncoder().encode(plaintext)
+    );
+    const combined = new Uint8Array(nonce.length + encrypted.byteLength);
+    combined.set(nonce);
+    combined.set(new Uint8Array(encrypted), nonce.length);
+    const result = buf2hex(combined.buffer);
+    log$7(`XPFF header generated for guest ID ${guestId}: ${result}`);
+    return result;
+  }
+}
+const xpffBaseKey = "0e6be1f1e21ffc33590b888fd4dc81b19713e570e805d4e5df80a493c9571a05";
+function xpffPlain() {
+  const timestamp = Date.now();
+  return JSON.stringify({
+    navigator_properties: {
+      hasBeenActive: "true",
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+      webdriver: "false"
+    },
+    created_at: timestamp
+  });
+}
+async function generateXPFFHeader(guestId) {
+  const generator = new XPFFHeaderGenerator(xpffBaseKey);
+  const plaintext = xpffPlain();
+  return generator.generateHeader(plaintext, guestId);
+}
+
+const log$6 = debug("twitter-scraper:auth");
+function withTransform(fetchFn, transform) {
+  return async (input, init) => {
+    const fetchArgs = await transform?.request?.(input, init) ?? [
+      input,
+      init
+    ];
+    const res = await fetchFn(...fetchArgs);
+    return await transform?.response?.(res) ?? res;
+  };
+}
+class TwitterGuestAuth {
+  constructor(bearerToken, options) {
+    this.options = options;
+    this.fetch = withTransform(options?.fetch ?? fetch, options?.transform);
+    this.rateLimitStrategy = options?.rateLimitStrategy ?? new WaitingRateLimitStrategy();
+    this.bearerToken = bearerToken;
+    this.jar = new CookieJar();
+  }
+  async onRateLimit(event) {
+    await this.rateLimitStrategy.onRateLimit(event);
+  }
+  cookieJar() {
+    return this.jar;
+  }
+  isLoggedIn() {
+    return Promise.resolve(false);
+  }
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  login(_username, _password, _email) {
+    return this.updateGuestToken();
+  }
+  logout() {
+    this.deleteToken();
+    this.jar = new CookieJar();
+    return Promise.resolve();
+  }
+  deleteToken() {
+    delete this.guestToken;
+    delete this.guestCreatedAt;
+  }
+  hasToken() {
+    return this.guestToken != null;
+  }
+  authenticatedAt() {
+    if (this.guestCreatedAt == null) {
+      return null;
+    }
+    return new Date(this.guestCreatedAt);
+  }
+  /**
+   * Install only authentication credentials (bearer token, guest token, cookies)
+   * without browser fingerprint or platform headers. Useful for callers that
+   * build their own header set (e.g. the login flow).
+   */
+  async installAuthCredentials(headers, bearerTokenOverride) {
+    const tokenToUse = bearerTokenOverride ?? this.bearerToken;
+    headers.set("authorization", `Bearer ${tokenToUse}`);
+    if (!bearerTokenOverride) {
+      if (this.shouldUpdate()) {
+        await this.updateGuestToken();
+      }
+      if (this.guestToken) {
+        headers.set("x-guest-token", this.guestToken);
+      }
+    }
+    headers.set("cookie", await this.getCookieString());
+  }
+  async installTo(headers, url, bearerTokenOverride) {
+    await this.installAuthCredentials(headers, bearerTokenOverride);
+    headers.set("user-agent", CHROME_USER_AGENT);
+    if (!headers.has("accept")) {
+      headers.set("accept", "*/*");
+    }
+    headers.set("accept-language", "en-US,en;q=0.9");
+    headers.set("sec-ch-ua", CHROME_SEC_CH_UA);
+    headers.set("sec-ch-ua-mobile", "?0");
+    headers.set("sec-ch-ua-platform", '"Windows"');
+    headers.set("referer", "https://x.com/");
+    headers.set("origin", "https://x.com");
+    headers.set("sec-fetch-site", "same-site");
+    headers.set("sec-fetch-mode", "cors");
+    headers.set("sec-fetch-dest", "empty");
+    headers.set("priority", "u=1, i");
+    if (!headers.has("content-type") && (url.includes("api.x.com/graphql/") || url.includes("x.com/i/api/graphql/"))) {
+      headers.set("content-type", "application/json");
+    }
+    await this.installCsrfToken(headers);
+    if (this.options?.experimental?.xpff) {
+      const guestId = await this.guestId();
+      if (guestId != null) {
+        const xpffHeader = await generateXPFFHeader(guestId);
+        headers.set("x-xp-forwarded-for", xpffHeader);
+      }
+    }
+  }
+  async installCsrfToken(headers) {
+    const cookies = await this.getCookies();
+    const xCsrfToken = cookies.find((cookie) => cookie.key === "ct0");
+    if (xCsrfToken) {
+      headers.set("x-csrf-token", xCsrfToken.value);
+    }
+  }
+  async setCookie(key, value) {
+    const cookie = Cookie.parse(`${key}=${value}`);
+    if (!cookie) {
+      throw new Error("Failed to parse cookie.");
+    }
+    await this.jar.setCookie(cookie, this.getCookieJarUrl());
+    if (typeof document !== "undefined") {
+      document.cookie = cookie.toString();
+    }
+  }
+  async getCookies() {
+    return this.jar.getCookies(this.getCookieJarUrl());
+  }
+  async getCookieString() {
+    const cookies = await this.getCookies();
+    return cookies.map((cookie) => `${cookie.key}=${cookie.value}`).join("; ");
+  }
+  async removeCookie(key) {
+    const store = this.jar.store;
+    const cookies = await this.jar.getCookies(this.getCookieJarUrl());
+    for (const cookie of cookies) {
+      if (!cookie.domain || !cookie.path) continue;
+      await store.removeCookie(cookie.domain, cookie.path, key);
+      if (typeof document !== "undefined") {
+        document.cookie = `${cookie.key}=; Max-Age=0; path=${cookie.path}; domain=${cookie.domain}`;
+      }
+    }
+  }
+  getCookieJarUrl() {
+    return typeof document !== "undefined" ? document.location.toString() : "https://x.com";
+  }
+  async guestId() {
+    const cookies = await this.getCookies();
+    const guestIdCookie = cookies.find((cookie) => cookie.key === "guest_id");
+    return guestIdCookie ? guestIdCookie.value : null;
+  }
+  /**
+   * Updates the authentication state with a new guest token from the Twitter API.
+   */
+  async updateGuestToken() {
+    try {
+      await this.updateGuestTokenCore();
+    } catch (err) {
+      log$6("Failed to update guest token; this may cause issues:", err);
+    }
+  }
+  async updateGuestTokenCore() {
+    const guestActivateUrl = "https://api.x.com/1.1/guest/activate.json";
+    const headers = new Headers({
+      authorization: `Bearer ${this.bearerToken}`,
+      "user-agent": CHROME_USER_AGENT,
+      accept: "*/*",
+      "accept-language": "en-US,en;q=0.9",
+      "content-type": "application/x-www-form-urlencoded",
+      "sec-ch-ua": CHROME_SEC_CH_UA,
+      "sec-ch-ua-mobile": "?0",
+      "sec-ch-ua-platform": '"Windows"',
+      origin: "https://x.com",
+      referer: "https://x.com/",
+      "sec-fetch-site": "same-site",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-dest": "empty",
+      cookie: await this.getCookieString()
+    });
+    log$6(`Making POST request to ${guestActivateUrl}`);
+    const res = await this.fetch(guestActivateUrl, {
+      method: "POST",
+      headers
+    });
+    await updateCookieJar(this.jar, res.headers);
+    if (!res.ok) {
+      throw new AuthenticationError(await res.text());
+    }
+    const o = await flexParseJson(res);
+    if (o == null || o["guest_token"] == null) {
+      throw new AuthenticationError("guest_token not found.");
+    }
+    const newGuestToken = o["guest_token"];
+    if (typeof newGuestToken !== "string") {
+      throw new AuthenticationError("guest_token was not a string.");
+    }
+    this.guestToken = newGuestToken;
+    this.guestCreatedAt = /* @__PURE__ */ new Date();
+    await this.setCookie("gt", newGuestToken);
+    log$6(`Updated guest token (length: ${newGuestToken.length})`);
+  }
+  /**
+   * Returns if the authentication token needs to be updated or not.
+   * @returns `true` if the token needs to be updated; `false` otherwise.
+   */
+  shouldUpdate() {
+    return !this.hasToken() || this.guestCreatedAt != null && this.guestCreatedAt < new Date((/* @__PURE__ */ new Date()).valueOf() - 3 * 60 * 60 * 1e3);
+  }
+}
+
+class Platform {
+  async randomizeCiphers() {
+    const platform = await Platform.importPlatform();
+    await platform?.randomizeCiphers();
+  }
+  static async importPlatform() {
+    {
+      const { platform } = await Promise.resolve().then(function () { return index; });
+      return platform;
+    }
+  }
+}
+
+const log$5 = debug("twitter-scraper:xctxid");
+let linkedom = null;
+async function linkedomImport() {
+  if (!linkedom) {
+    const mod = await import('linkedom');
+    linkedom = mod;
+    return mod;
+  }
+  return linkedom;
+}
+async function parseHTML(html) {
+  if (typeof window !== "undefined") {
+    const { defaultView } = new DOMParser().parseFromString(html, "text/html");
+    if (!defaultView) {
+      throw new Error("Failed to get defaultView from parsed HTML.");
+    }
+    return defaultView;
+  } else {
+    const { DOMParser: DOMParser2 } = await linkedomImport();
+    return new DOMParser2().parseFromString(html, "text/html").defaultView;
+  }
+}
+async function handleXMigration(fetchFn) {
+  const headers = {
+    accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    "accept-language": "ja",
+    "cache-control": "no-cache",
+    pragma: "no-cache",
+    priority: "u=0, i",
+    "sec-ch-ua": CHROME_SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-dest": "document",
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-site": "none",
+    "sec-fetch-user": "?1",
+    "upgrade-insecure-requests": "1",
+    "user-agent": CHROME_USER_AGENT
+  };
+  const response = await fetchFn("https://x.com", {
+    headers
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch X homepage: ${response.statusText}`);
+  }
+  const htmlText = await response.text();
+  let dom = await parseHTML(htmlText);
+  let document = dom.window.document;
+  const migrationRedirectionRegex = new RegExp(
+    "(http(?:s)?://(?:www\\.)?(twitter|x){1}\\.com(/x)?/migrate([/?])?tok=[a-zA-Z0-9%\\-_]+)+",
+    "i"
+  );
+  const metaRefresh = document.querySelector("meta[http-equiv='refresh']");
+  const metaContent = metaRefresh ? metaRefresh.getAttribute("content") || "" : "";
+  const migrationRedirectionUrl = migrationRedirectionRegex.exec(metaContent) || migrationRedirectionRegex.exec(htmlText);
+  if (migrationRedirectionUrl) {
+    const redirectResponse = await fetchFn(migrationRedirectionUrl[0]);
+    if (!redirectResponse.ok) {
+      throw new Error(
+        `Failed to follow migration redirection: ${redirectResponse.statusText}`
+      );
+    }
+    const redirectHtml = await redirectResponse.text();
+    dom = await parseHTML(redirectHtml);
+    document = dom.window.document;
+  }
+  const migrationForm = document.querySelector("form[name='f']") || document.querySelector("form[action='https://x.com/x/migrate']");
+  if (migrationForm) {
+    const url = migrationForm.getAttribute("action") || "https://x.com/x/migrate";
+    const method = migrationForm.getAttribute("method") || "POST";
+    const requestPayload = new FormData();
+    const inputFields = migrationForm.querySelectorAll("input");
+    for (const element of Array.from(inputFields)) {
+      const name = element.getAttribute("name");
+      const value = element.getAttribute("value");
+      if (name && value) {
+        requestPayload.append(name, value);
+      }
+    }
+    const formResponse = await fetchFn(url, {
+      method,
+      body: requestPayload,
+      headers
+    });
+    if (!formResponse.ok) {
+      throw new Error(
+        `Failed to submit migration form: ${formResponse.statusText}`
+      );
+    }
+    const formHtml = await formResponse.text();
+    dom = await parseHTML(formHtml);
+    document = dom.window.document;
+  }
+  return document;
+}
+let cachedDocumentPromise = null;
+let cachedDocumentTimestamp = 0;
+const DOCUMENT_CACHE_TTL = 5 * 60 * 1e3;
+async function getCachedDocument(fetchFn) {
+  const now = Date.now();
+  if (!cachedDocumentPromise || now - cachedDocumentTimestamp > DOCUMENT_CACHE_TTL) {
+    log$5("Fetching fresh x.com document for transaction ID generation");
+    cachedDocumentTimestamp = now;
+    cachedDocumentPromise = handleXMigration(fetchFn).catch((err) => {
+      cachedDocumentPromise = null;
+      throw err;
+    });
+  } else {
+    log$5("Using cached x.com document for transaction ID generation");
+  }
+  return cachedDocumentPromise;
+}
+let ClientTransaction = null;
+async function clientTransaction() {
+  if (!ClientTransaction) {
+    const mod = await import('x-client-transaction-id');
+    ClientTransaction = mod.ClientTransaction;
+    return mod.ClientTransaction;
+  }
+  return ClientTransaction;
+}
+async function generateTransactionId(url, fetchFn, method) {
+  const parsedUrl = new URL(url);
+  const path = parsedUrl.pathname;
+  log$5(`Generating transaction ID for ${method} ${path}`);
+  const document = await getCachedDocument(fetchFn);
+  const ClientTransactionClass = await clientTransaction();
+  const transaction = await ClientTransactionClass.create(document);
+  const transactionId = await transaction.generateTransactionId(method, path);
+  log$5(`Transaction ID: ${transactionId}`);
+  return transactionId;
+}
+
+const CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
+const CHROME_SEC_CH_UA = '"Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144"';
+const CHROME_JA3 = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-10-35-16-11-51-27-65037-43-45-18-23-5-65281-13-17613,4588-29-23-24,0";
+const CHROME_JA4R = "t13d1516h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0017,001b,0023,002b,002d,0033,44cd,fe0d,ff01_0403,0804,0401,0503,0805,0501,0806,0601";
+const CHROME_HTTP2_FINGERPRINT = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p";
+const CHROME_HEADER_ORDER = [
+  // HTTP/2 pseudo-headers (Chrome 144 order: method, authority, scheme, path)
+  ":method",
+  ":authority",
+  ":scheme",
+  ":path",
+  // Chrome Client Hints (mandatory for modern detection bypass)
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+  // Standard browser headers
+  "upgrade-insecure-requests",
+  "user-agent",
+  "accept",
+  "origin",
+  "sec-fetch-site",
+  "sec-fetch-mode",
+  "sec-fetch-user",
+  "sec-fetch-dest",
+  "referer",
+  "accept-encoding",
+  "accept-language",
+  "priority",
+  // Authentication headers
+  "authorization",
+  "x-csrf-token",
+  "x-guest-token",
+  "x-twitter-auth-type",
+  "x-twitter-active-user",
+  "x-twitter-client-language",
+  "x-client-transaction-id",
+  "x-xp-forwarded-for",
+  // POST-specific
+  "content-type",
+  "cookie"
+];
+
+const log$4 = debug("twitter-scraper:api");
+const bearerToken = "AAAAAAAAAAAAAAAAAAAAAFQODgEAAAAAVHTp76lzh3rFzcHbmHVvQxYYpTw%3DckAlMINMjmCwxUcaXbAN4XqJVdgMJaHqNOFgPMK0zN1qLqLQCF";
+const bearerToken2 = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+async function jitter(maxMs) {
+  const jitter2 = Math.random() * maxMs;
+  await new Promise((resolve) => setTimeout(resolve, jitter2));
+}
+async function requestApi(url, auth, method = "GET", platform = new Platform(), headers = new Headers(), bearerTokenOverride, body) {
+  log$4(`Making ${method} request to ${url}`);
+  await auth.installTo(headers, url, bearerTokenOverride);
+  await platform.randomizeCiphers();
+  if (method == "POST") {
+    headers.set("Content-Type", "application/json");
+  }
+  if (auth instanceof TwitterGuestAuth && auth.options?.experimental?.xClientTransactionId) {
+    const transactionId = await generateTransactionId(
+      url,
+      auth.fetch.bind(auth),
+      method
+    );
+    headers.set("x-client-transaction-id", transactionId);
+  }
+  let res;
+  do {
+    const fetchParameters = [
+      url,
+      {
+        method,
+        headers,
+        body: JSON.stringify(body),
+        credentials: "include"
+      }
+    ];
+    try {
+      res = await auth.fetch(...fetchParameters);
+    } catch (err) {
+      if (!(err instanceof Error)) {
+        throw err;
+      }
+      return {
+        success: false,
+        err
+      };
+    }
+    await updateCookieJar(auth.cookieJar(), res.headers);
+    if (res.status === 429) {
+      log$4("Rate limit hit, waiting for retry...");
+      await auth.onRateLimit({
+        fetchParameters,
+        response: res
+      });
+    }
+  } while (res.status === 429);
+  if (!res.ok) {
+    return {
+      success: false,
+      err: await ApiError.fromResponse(res)
+    };
+  }
+  const value = await flexParseJson(res);
+  if (res.headers.get("x-rate-limit-incoming") == "0") {
+    auth.deleteToken();
+    return { success: true, value };
+  } else {
+    return { success: true, value };
+  }
+}
+async function flexParseJson(res) {
+  try {
+    return await res.json();
+  } catch {
+    log$4("Failed to parse response as JSON, trying text parse...");
+    const text = await res.text();
+    log$4("Response text:", text);
+    return JSON.parse(text);
+  }
+}
+function addApiFeatures(o) {
+  return {
+    ...o,
+    rweb_lists_timeline_redesign_enabled: true,
+    responsive_web_graphql_exclude_directive_enabled: true,
+    verified_phone_label_enabled: false,
+    creator_subscriptions_tweet_preview_api_enabled: true,
+    responsive_web_graphql_timeline_navigation_enabled: true,
+    responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+    tweetypie_unmention_optimization_enabled: true,
+    responsive_web_edit_tweet_api_enabled: true,
+    graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+    view_counts_everywhere_api_enabled: true,
+    longform_notetweets_consumption_enabled: true,
+    tweet_awards_web_tipping_enabled: false,
+    freedom_of_speech_not_reach_fetch_enabled: true,
+    standardized_nudges_misinfo: true,
+    longform_notetweets_rich_text_read_enabled: true,
+    responsive_web_enhance_cards_enabled: false,
+    subscriptions_verification_info_enabled: true,
+    subscriptions_verification_info_reason_enabled: true,
+    subscriptions_verification_info_verified_since_enabled: true,
+    super_follow_badge_privacy_enabled: false,
+    super_follow_exclusive_tweet_notifications_enabled: false,
+    super_follow_tweet_api_enabled: false,
+    super_follow_user_api_enabled: false,
+    android_graphql_skip_api_media_color_palette: false,
+    creator_subscriptions_subscription_count_enabled: false,
+    blue_business_profile_image_shape_enabled: false,
+    unified_cards_ad_metadata_container_dynamic_card_content_query_enabled: false
+  };
+}
+function addApiParams(params, includeTweetReplies) {
+  params.set("include_profile_interstitial_type", "1");
+  params.set("include_blocking", "1");
+  params.set("include_blocked_by", "1");
+  params.set("include_followed_by", "1");
+  params.set("include_want_retweets", "1");
+  params.set("include_mute_edge", "1");
+  params.set("include_can_dm", "1");
+  params.set("include_can_media_tag", "1");
+  params.set("include_ext_has_nft_avatar", "1");
+  params.set("include_ext_is_blue_verified", "1");
+  params.set("include_ext_verified_type", "1");
+  params.set("skip_status", "1");
+  params.set("cards_platform", "Web-12");
+  params.set("include_cards", "1");
+  params.set("include_ext_alt_text", "true");
+  params.set("include_ext_limited_action_results", "false");
+  params.set("include_quote_count", "true");
+  params.set("include_reply_count", "1");
+  params.set("tweet_mode", "extended");
+  params.set("include_ext_collab_control", "true");
+  params.set("include_ext_views", "true");
+  params.set("include_entities", "true");
+  params.set("include_user_entities", "true");
+  params.set("include_ext_media_color", "true");
+  params.set("include_ext_media_availability", "true");
+  params.set("include_ext_sensitive_media_warning", "true");
+  params.set("include_ext_trusted_friends_metadata", "true");
+  params.set("send_error_codes", "true");
+  params.set("simple_quoted_tweet", "true");
+  params.set("include_tweet_replies", `${includeTweetReplies}`);
+  params.set(
+    "ext",
+    "mediaStats,highlightedLabel,hasNftAvatar,voiceInfo,birdwatchPivot,enrichments,superFollowMetadata,unmentionInfo,editControl,collab_control,vibe"
+  );
+  return params;
+}
+
+const endpoints = {
+  UserTweets: "https://api.x.com/graphql/N2tFDY-MlrLxXJ9F_ZxJGA/UserTweets?variables=%7B%22userId%22%3A%2244196397%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Atrue%2C%22withQuickPromoteEligibilityTweetFields%22%3Atrue%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticlePlainText%22%3Afalse%7D",
+  UserTweetsAndReplies: "https://api.x.com/graphql/2NDLUdBmT_IB5uGwZ3tHRg/UserTweetsAndReplies?variables=%7B%22userId%22%3A%221806359170830172162%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Atrue%2C%22withCommunity%22%3Atrue%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticlePlainText%22%3Afalse%7D",
+  UserLikedTweets: "https://api.x.com/graphql/Pcw-j9lrSeDMmkgnIejJiQ/Likes?variables=%7B%22userId%22%3A%222244196397%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Afalse%2C%22withClientEventToken%22%3Afalse%2C%22withBirdwatchNotes%22%3Afalse%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticlePlainText%22%3Afalse%7D",
+  UserByScreenName: "https://api.x.com/graphql/AWbeRIdkLtqTRN7yL_H8yw/UserByScreenName?variables=%7B%22screen_name%22%3A%22elonmusk%22%2C%22withGrokTranslatedBio%22%3Atrue%7D&features=%7B%22hidden_profile_subscriptions_enabled%22%3Atrue%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22subscriptions_verification_info_is_identity_verified_enabled%22%3Atrue%2C%22subscriptions_verification_info_verified_since_enabled%22%3Atrue%2C%22highlights_tweets_tab_ui_enabled%22%3Atrue%2C%22responsive_web_twitter_article_notes_tab_enabled%22%3Atrue%2C%22subscriptions_feature_can_gift_premium%22%3Atrue%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%7D&fieldToggles=%7B%22withPayments%22%3Afalse%2C%22withAuxiliaryUserLabels%22%3Atrue%7D",
+  TweetDetail: "https://api.x.com/graphql/YCNdW_ZytXfV9YR3cJK9kw/TweetDetail?variables=%7B%22focalTweetId%22%3A%221985465713096794294%22%2C%22with_rux_injections%22%3Afalse%2C%22rankingMode%22%3A%22Relevance%22%2C%22includePromotedContent%22%3Atrue%2C%22withCommunity%22%3Atrue%2C%22withQuickPromoteEligibilityTweetFields%22%3Atrue%2C%22withBirdwatchNotes%22%3Atrue%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticleRichContentState%22%3Atrue%2C%22withArticlePlainText%22%3Afalse%2C%22withGrokAnalyze%22%3Afalse%2C%22withDisallowedReplyControls%22%3Afalse%7D",
+  TweetResultByRestId: "https://api.x.com/graphql/4PdbzTmQ5PTjz9RiureISQ/TweetResultByRestId?variables=%7B%22tweetId%22%3A%221985465713096794294%22%2C%22includePromotedContent%22%3Atrue%2C%22withBirdwatchNotes%22%3Atrue%2C%22withVoice%22%3Atrue%2C%22withCommunity%22%3Atrue%7D&features=%7B%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticleRichContentState%22%3Atrue%2C%22withArticlePlainText%22%3Afalse%7D",
+  ListTweets: "https://api.x.com/graphql/Uv3buKIUElzL3Iuc0L0O5g/ListLatestTweetsTimeline?variables=%7B%22listId%22%3A%221736495155002106192%22%2C%22count%22%3A20%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
+  SearchTimeline: "https://api.x.com/graphql/ML-n2SfAxx5S_9QMqNejbg/SearchTimeline?variables=%7B%22rawQuery%22%3A%22twitter%22%2C%22count%22%3A20%2C%22querySource%22%3A%22typed_query%22%2C%22product%22%3A%22Top%22%2C%22withGrokTranslatedBio%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
+  Followers: "https://api.x.com/graphql/P7m4Qr-rJEB8KUluOenU6A/Followers?variables=%7B%22userId%22%3A%221806359170830172162%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Afalse%2C%22withGrokTranslatedBio%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
+  Following: "https://api.x.com/graphql/T5wihsMTYHncY7BB4YxHSg/Following?variables=%7B%22userId%22%3A%221806359170830172162%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Afalse%2C%22withGrokTranslatedBio%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
+  Retweeters: "https://x.com/i/api/graphql/YJorz0-mVr5zpBcRRMrrsA/Retweeters?variables=%7B%22tweetId%22%3A%221707237519085998222%22%2C%22count%22%3A40%2C%22cursor%22%3A%22HCawq4TSy63krTEAAA%3D%3D%22%2C%22includePromotedContent%22%3Atrue%7D&features=%7B%22responsive_web_graphql_exclude_directive_enabled%22%3Atrue%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_home_pinned_timelines_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22tweetypie_unmention_optimization_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Afalse%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_media_download_video_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
+  Favoriters: "https://x.com/i/api/graphql/8uqZ3OKckjBWnOm-TMyCPA/Favoriters?variables=%7B%22tweetId%22%3A%221707237519085998222%22%2C%22count%22%3A40%2C%22cursor%22%3A%22HCaAgIDd1db2rTEAAA%3D%3D%22%2C%22includePromotedContent%22%3Atrue%7D&features=%7B%22responsive_web_graphql_exclude_directive_enabled%22%3Atrue%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_home_pinned_timelines_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22tweetypie_unmention_optimization_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Afalse%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_media_download_video_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
+  Message: "https://x.com/i/api/1.1/dm/new2.json?ext=mediaColor%2CaltText%2CmediaStats%2ChighlightedLabel%2ChasNftAvatar%2CvoiceInfo%2CbirdwatchPivot%2CsuperFollowMetadata%2CunmentionInfo%2CeditControl&include_ext_alt_text=true&include_ext_limited_action_results=true&include_reply_count=1&tweet_mode=extended&include_ext_views=true&include_groups=true&include_inbox_timelines=true&include_ext_media_color=true&supports_reactions=true",
+  DmAvPermissions: "https://api.x.com/graphql/FCIYt1sea5g3OmMtg3YxFw/DmAvPermissionsQuery?variables=%7B%22recipient_ids%22%3A%5B%221711425617508405248%22%5D%7D",
+  GenerateXChatToken: "https://api.x.com/graphql/Qh3fZRjPPtPoHYR_2sCZsA/GenerateXChatTokenMutation",
+  GetPublicKeys: "https://api.x.com/graphql/C-YphxeIcPLOGtFNGhkuOw/GetPublicKeysQuery?variables=%7B%22ids%22%3A%5B%221721149954838650880%22%5D%2C%22include_juicebox_tokens%22%3Atrue%7D",
+  GetConversationPage: "https://api.x.com/graphql/GX9ZijkxG8AqRMQVD7hMnQ/GetConversationPageQuery?variables=%7B%22conversation_id%22%3A%221711425617508405248%3A1721149954838650880%22%2C%22min_local_sequence_id%22%3Anull%2C%22min_conversation_key_version%22%3Anull%2C%22query_settings%22%3A%7B%22conversation_event_limit%22%3A200%2C%22inbox_conversation_event_limit%22%3A5%2C%22inbox_conversation_limit%22%3A20%2C%22user_event_limit%22%3A500%7D%7D",
+  SendMessageCreate: "https://api.x.com/graphql/TWRPP7gnKwV_R8-tE-Dd3Q/SendMessageCreateMutation"
+};
+class ApiRequest {
+  constructor(info) {
+    this.url = info.url;
+    this.variables = info.variables;
+    this.features = info.features;
+    this.fieldToggles = info.fieldToggles;
+  }
+  toRequestUrl() {
+    const params = new URLSearchParams();
+    if (this.variables) {
+      const variablesStr = stringify(this.variables);
+      if (variablesStr) params.set("variables", variablesStr);
+    }
+    if (this.features) {
+      const featuresStr = stringify(this.features);
+      if (featuresStr) params.set("features", featuresStr);
+    }
+    if (this.fieldToggles) {
+      const fieldTogglesStr = stringify(this.fieldToggles);
+      if (fieldTogglesStr) params.set("fieldToggles", fieldTogglesStr);
+    }
+    return `${this.url}?${params.toString()}`;
+  }
+}
+function parseEndpointExample(example) {
+  const { protocol, host, pathname, searchParams: query } = new URL(example);
+  const base = `${protocol}//${host}${pathname}`;
+  const variables = query.get("variables");
+  const features = query.get("features");
+  const fieldToggles = query.get("fieldToggles");
+  return new ApiRequest({
+    url: base,
+    variables: variables ? JSON.parse(variables) : void 0,
+    features: features ? JSON.parse(features) : void 0,
+    fieldToggles: fieldToggles ? JSON.parse(fieldToggles) : void 0
+  });
+}
+function createApiRequestFactory(endpoints2) {
+  return Object.entries(endpoints2).map(([endpointName, endpointExample]) => {
+    return {
+      [`create${endpointName}Request`]: () => {
+        return parseEndpointExample(endpointExample);
+      }
+    };
+  }).reduce((agg, next) => {
+    return Object.assign(agg, next);
+  });
+}
+const apiRequestFactory = createApiRequestFactory(endpoints);
+
+const subtle = globalThis.crypto.subtle;
+function b64encode(data) {
+  return Buffer.from(data).toString("base64");
+}
+function b64decode(data) {
+  return new Uint8Array(Buffer.from(data, "base64"));
+}
+function b64urlEncode(data) {
+  return Buffer.from(data).toString("base64url");
+}
+function sha256(data) {
+  return new Uint8Array(createHash("sha256").update(data).digest());
+}
+function concatBytes(...parts) {
+  const length = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+function int32be(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setInt32(0, value, false);
+  return out;
+}
+async function ready() {
+  await sodium.ready;
+}
+function publicKeyFromScalar(scalar) {
+  const ecdh = createECDH("prime256v1");
+  ecdh.setPrivateKey(Buffer.from(scalar));
+  return new Uint8Array(ecdh.getPublicKey());
+}
+async function importPrivateKey(scalar, publicSpki, kind) {
+  const publicKey = await subtle.importKey(
+    "spki",
+    publicSpki,
+    { name: kind, namedCurve: "P-256" },
+    true,
+    kind === "ECDH" ? [] : ["verify"]
+  );
+  const jwk = await subtle.exportKey("jwk", publicKey);
+  return subtle.importKey(
+    "jwk",
+    {
+      crv: "P-256",
+      ext: true,
+      kty: "EC",
+      d: b64urlEncode(scalar),
+      x: jwk.x,
+      y: jwk.y
+    },
+    { name: kind, namedCurve: "P-256" },
+    false,
+    kind === "ECDH" ? ["deriveBits"] : ["sign"]
+  );
+}
+function deriveWrapKeyAndIv(sharedSecret, ephemeralPublic) {
+  const digest = sha256(concatBytes(sharedSecret, int32be(1), ephemeralPublic));
+  return { key: digest.slice(0, 16), iv: digest.slice(16, 32) };
+}
+async function unwrapConversationKey(wrapped, ecdhPrivateKey) {
+  const ephemeralPublic = wrapped.slice(0, 65);
+  const ciphertext = wrapped.slice(65);
+  const peerKey = await subtle.importKey(
+    "raw",
+    ephemeralPublic,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+  const sharedSecret = new Uint8Array(
+    await subtle.deriveBits(
+      { name: "ECDH", public: peerKey },
+      ecdhPrivateKey,
+      256
+    )
+  );
+  const { key, iv } = deriveWrapKeyAndIv(sharedSecret, ephemeralPublic);
+  const aesKey = await subtle.importKey(
+    "raw",
+    key,
+    { name: "AES-GCM" },
+    false,
+    ["decrypt"]
+  );
+  const plaintext = await subtle.decrypt(
+    { name: "AES-GCM", iv },
+    aesKey,
+    ciphertext
+  );
+  return new Uint8Array(plaintext);
+}
+async function secretboxEncrypt(plaintext, conversationKey) {
+  await ready();
+  const nonce = randomBytes(24);
+  const box = sodium.crypto_secretbox_easy(plaintext, nonce, conversationKey);
+  return concatBytes(nonce, box);
+}
+function computeFrankingTag(contents, mediaHashes, frankingNonce, messageId, conversationId) {
+  const encoder = new TextEncoder();
+  const conversationIdBytes = encoder.encode(conversationId);
+  return sha256(
+    concatBytes(
+      encoder.encode("xchat-franking"),
+      sha256(contents),
+      int32be(mediaHashes.length),
+      ...mediaHashes,
+      frankingNonce,
+      encoder.encode(messageId),
+      int32be(conversationIdBytes.length),
+      conversationIdBytes
+    )
+  );
+}
+function messageSignatureString(input) {
+  return [
+    "MessageCreateEvent",
+    input.messageId,
+    input.senderId,
+    input.conversationId,
+    input.conversationKeyVersion,
+    // Unpadded: the web client strips '=' here, and X rejects the event
+    // (failure code 13) if the padded form is signed.
+    b64encode(input.encryptedContents).replace(/=+$/, "")
+  ].join(",");
+}
+async function signMessageCreateEvent(input, signingPrivateKey) {
+  const signature = await subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    signingPrivateKey,
+    new TextEncoder().encode(messageSignatureString(input))
+  );
+  return new Uint8Array(signature);
+}
+
+let sdkPromise;
+function loadSdk() {
+  sdkPromise ?? (sdkPromise = (async () => {
+    const require = createRequire(`${process.cwd()}/noop.js`);
+    const bindingsPath = require.resolve("juicebox-sdk/juicebox-sdk_bg.js");
+    const sdk = await import(bindingsPath);
+    const wasmPath = require.resolve("juicebox-sdk/juicebox-sdk_bg.wasm");
+    const bytes = await readFile(wasmPath);
+    const { instance } = await WebAssembly.instantiate(bytes, {
+      "./juicebox-sdk_bg.js": sdk
+    });
+    sdk.__wbg_set_wasm(instance.exports);
+    return sdk;
+  })());
+  return sdkPromise;
+}
+function b64ToBytes(value) {
+  return new Uint8Array(Buffer.from(value, "base64"));
+}
+async function recoverXChatKeys(pin, response) {
+  const userResult = response.data?.user_results_by_rest_ids?.[0];
+  const keyEntries = userResult?.result?.get_public_keys?.public_keys_with_token_map;
+  if (!userResult || !keyEntries?.length) {
+    throw new Error("No XChat public keys found for this account.");
+  }
+  const entry = keyEntries.reduce(
+    (latest, next) => BigInt(next.public_key_with_metadata.version) > BigInt(latest.public_key_with_metadata.version) ? next : latest
+  );
+  const { public_key_with_metadata: metadata, token_map: tokenMap } = entry;
+  const keyVersion = metadata.version;
+  const ecdhSpki = b64ToBytes(metadata.public_key.public_key);
+  const signingSpkiB64 = metadata.public_key.signing_public_key;
+  if (!signingSpkiB64) {
+    throw new Error("Account has no XChat signing key registered.");
+  }
+  const signingSpki = b64ToBytes(signingSpkiB64);
+  const sdk = await loadSdk();
+  const configuration = new sdk.Configuration(
+    JSON.parse(tokenMap.key_store_token_map_json)
+  );
+  const tokensByRealm = new Map(
+    tokenMap.token_map.map((t) => [t.key, t.value.token])
+  );
+  const previousGlobal = globalThis.JuiceboxGetAuthToken;
+  globalThis.JuiceboxGetAuthToken = async (realmId) => {
+    const hex = Buffer.from(realmId).toString("hex");
+    const token = tokensByRealm.get(hex);
+    if (!token) {
+      throw new Error(`No Juicebox auth token for realm ${hex}`);
+    }
+    return token;
+  };
+  let secret;
+  try {
+    const client = new sdk.Client(configuration, []);
+    secret = await client.recover(
+      new TextEncoder().encode(pin),
+      new Uint8Array()
+    );
+  } finally {
+    if (previousGlobal === void 0) {
+      delete globalThis.JuiceboxGetAuthToken;
+    } else {
+      globalThis.JuiceboxGetAuthToken = previousGlobal;
+    }
+  }
+  if (secret.length !== 64) {
+    throw new Error(
+      `Unexpected XChat recovered secret length ${secret.length} (expected 64).`
+    );
+  }
+  const halves = [secret.slice(0, 32), secret.slice(32, 64)];
+  const ecdhPoint = ecdhSpki.slice(-65);
+  const signingPoint = signingSpki.slice(-65);
+  const ecdhScalar = halves.find(
+    (half) => Buffer.from(publicKeyFromScalar(half)).equals(ecdhPoint)
+  );
+  const signingScalar = halves.find(
+    (half) => Buffer.from(publicKeyFromScalar(half)).equals(signingPoint)
+  );
+  if (!ecdhScalar || !signingScalar) {
+    throw new Error("Recovered XChat secret does not match the public keys.");
+  }
+  return {
+    userId: userResult.rest_id,
+    keyVersion,
+    ecdhPrivateKey: await importPrivateKey(ecdhScalar, ecdhSpki, "ECDH"),
+    ecdsaPrivateKey: await importPrivateKey(
+      signingScalar,
+      signingSpki,
+      "ECDSA"
+    )
+  };
+}
+
+var ThriftType = /* @__PURE__ */ ((ThriftType2) => {
+  ThriftType2[ThriftType2["Stop"] = 0] = "Stop";
+  ThriftType2[ThriftType2["Bool"] = 2] = "Bool";
+  ThriftType2[ThriftType2["Byte"] = 3] = "Byte";
+  ThriftType2[ThriftType2["I16"] = 6] = "I16";
+  ThriftType2[ThriftType2["I32"] = 8] = "I32";
+  ThriftType2[ThriftType2["I64"] = 10] = "I64";
+  ThriftType2[ThriftType2["String"] = 11] = "String";
+  ThriftType2[ThriftType2["Struct"] = 12] = "Struct";
+  ThriftType2[ThriftType2["Map"] = 13] = "Map";
+  ThriftType2[ThriftType2["Set"] = 14] = "Set";
+  ThriftType2[ThriftType2["List"] = 15] = "List";
+  return ThriftType2;
+})(ThriftType || {});
+class ThriftError extends Error {
+}
+class Reader {
+  constructor(buf) {
+    this.buf = buf;
+    this.offset = 0;
+  }
+  get position() {
+    return this.offset;
+  }
+  byte() {
+    if (this.offset >= this.buf.length) {
+      throw new ThriftError("Unexpected end of Thrift data");
+    }
+    return this.buf[this.offset++];
+  }
+  bytes(length) {
+    if (this.offset + length > this.buf.length) {
+      throw new ThriftError("Unexpected end of Thrift data");
+    }
+    const out = this.buf.subarray(this.offset, this.offset + length);
+    this.offset += length;
+    return out;
+  }
+  i16() {
+    const b = this.bytes(2);
+    return b[0] << 8 | b[1];
+  }
+  i32() {
+    const b = this.bytes(4);
+    return (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) >>> 0 | 0;
+  }
+  i64() {
+    const b = this.bytes(8);
+    let v = 0n;
+    for (const byte of b) {
+      v = v << 8n | BigInt(byte);
+    }
+    return BigInt.asIntN(64, v);
+  }
+  value(type) {
+    switch (type) {
+      case 2 /* Bool */:
+        return { type, value: this.byte() !== 0 };
+      case 3 /* Byte */:
+        return { type, value: this.byte() };
+      case 6 /* I16 */:
+        return { type, value: this.i16() };
+      case 8 /* I32 */:
+        return { type, value: this.i32() };
+      case 10 /* I64 */:
+        return { type, value: this.i64() };
+      case 11 /* String */:
+        return { type, value: this.bytes(this.i32()) };
+      case 12 /* Struct */:
+        return { type, value: this.struct() };
+      case 15 /* List */:
+      case 14 /* Set */: {
+        const elementType = this.byte();
+        const count = this.i32();
+        const elements = [];
+        for (let i = 0; i < count; i++) {
+          elements.push(this.value(elementType));
+        }
+        return { type, value: { elementType, elements } };
+      }
+      case 13 /* Map */: {
+        const keyType = this.byte();
+        const valueType = this.byte();
+        const count = this.i32();
+        const entries = [];
+        for (let i = 0; i < count; i++) {
+          entries.push([this.value(keyType), this.value(valueType)]);
+        }
+        return { type, value: { keyType, valueType, entries } };
+      }
+      default:
+        throw new ThriftError(`Unsupported Thrift type ${type}`);
+    }
+  }
+  struct() {
+    const out = /* @__PURE__ */ new Map();
+    for (; ; ) {
+      const type = this.byte();
+      if (type === 0 /* Stop */) {
+        return out;
+      }
+      const id = this.i16();
+      out.set(id, this.value(type));
+    }
+  }
+}
+function decodeStruct(buf) {
+  return new Reader(buf).struct();
+}
+class Writer {
+  constructor() {
+    this.chunks = [];
+  }
+  push(...values) {
+    this.chunks.push(new Uint8Array(values));
+  }
+  byte(v) {
+    this.push(v & 255);
+  }
+  bytes(v) {
+    this.chunks.push(v);
+  }
+  i16(v) {
+    this.push(v >> 8 & 255, v & 255);
+  }
+  i32(v) {
+    this.push(v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255);
+  }
+  i64(v) {
+    const u = BigInt.asUintN(64, v);
+    for (let shift = 56n; shift >= 0n; shift -= 8n) {
+      this.push(Number(u >> shift & 0xffn));
+    }
+  }
+  value(v) {
+    switch (v.type) {
+      case 2 /* Bool */:
+        this.byte(v.value ? 1 : 0);
+        return;
+      case 3 /* Byte */:
+        this.byte(v.value);
+        return;
+      case 6 /* I16 */:
+        this.i16(v.value);
+        return;
+      case 8 /* I32 */:
+        this.i32(v.value);
+        return;
+      case 10 /* I64 */:
+        this.i64(v.value);
+        return;
+      case 11 /* String */:
+        this.i32(v.value.length);
+        this.bytes(v.value);
+        return;
+      case 12 /* Struct */:
+        this.struct(v.value);
+        return;
+      case 15 /* List */:
+      case 14 /* Set */:
+        this.byte(v.value.elementType);
+        this.i32(v.value.elements.length);
+        for (const element of v.value.elements) {
+          this.value(element);
+        }
+        return;
+      case 13 /* Map */:
+        this.byte(v.value.keyType);
+        this.byte(v.value.valueType);
+        this.i32(v.value.entries.length);
+        for (const [key, val] of v.value.entries) {
+          this.value(key);
+          this.value(val);
+        }
+        return;
+    }
+  }
+  struct(s) {
+    for (const [id, v] of s) {
+      this.byte(v.type);
+      this.i16(id);
+      this.value(v);
+    }
+    this.byte(0 /* Stop */);
+  }
+  concat() {
+    const length = this.chunks.reduce((n, c) => n + c.length, 0);
+    const out = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      out.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return out;
+  }
+}
+function encodeStruct(s) {
+  const writer = new Writer();
+  writer.struct(s);
+  return writer.concat();
+}
+function tBool(value) {
+  return { type: 2 /* Bool */, value };
+}
+function tI32(value) {
+  return { type: 8 /* I32 */, value };
+}
+function tBinary(value) {
+  return { type: 11 /* String */, value };
+}
+function tString(value) {
+  return { type: 11 /* String */, value: new TextEncoder().encode(value) };
+}
+function tStruct(value) {
+  return { type: 12 /* Struct */, value };
+}
+function tList(elementType, elements = []) {
+  return { type: 15 /* List */, value: { elementType, elements } };
+}
+function getString(s, id) {
+  const f = s.get(id);
+  if (f?.type === 11 /* String */) {
+    return new TextDecoder().decode(f.value);
+  }
+  return void 0;
+}
+function getStruct(s, id) {
+  const f = s.get(id);
+  return f?.type === 12 /* Struct */ ? f.value : void 0;
+}
+function getList(s, id) {
+  const f = s.get(id);
+  return f?.type === 15 /* List */ || f?.type === 14 /* Set */ ? f.value : void 0;
+}
+function getI32(s, id) {
+  const f = s.get(id);
+  return f?.type === 8 /* I32 */ ? f.value : void 0;
+}
+
+function decodeMessageEvent(encoded) {
+  return decodeStruct(b64decode(encoded));
+}
+function getKeyChange(event) {
+  const payload = getStruct(event, 7);
+  const keyChange = payload && getStruct(payload, 3);
+  if (!keyChange) {
+    return null;
+  }
+  const inner = getStruct(keyChange, 1) ?? keyChange;
+  const version = getString(inner, 1);
+  const participants = getList(inner, 2);
+  if (!version || !participants) {
+    return null;
+  }
+  const wrappedKeysByUser = /* @__PURE__ */ new Map();
+  for (const participant of participants.elements) {
+    if (participant.type !== ThriftType.Struct) {
+      continue;
+    }
+    const userId = getString(participant.value, 1);
+    const wrapped = getString(participant.value, 2);
+    if (userId && wrapped) {
+      wrappedKeysByUser.set(userId, b64decode(wrapped));
+    }
+  }
+  return { version, wrappedKeysByUser };
+}
+function isNewerVersion(candidate, current) {
+  if (candidate.length !== current.length) {
+    return candidate.length > current.length;
+  }
+  return candidate > current;
+}
+function getConversationContext(encodedEvents, conversationId, senderId) {
+  let conversationToken;
+  let keyChange = null;
+  for (const encoded of encodedEvents) {
+    const event = decodeMessageEvent(encoded);
+    if (getString(event, 4) !== conversationId) {
+      continue;
+    }
+    conversationToken ?? (conversationToken = getString(event, 5));
+    const change = getKeyChange(event);
+    if (!change || !change.wrappedKeysByUser.has(senderId)) {
+      continue;
+    }
+    if (keyChange && !isNewerVersion(change.version, keyChange.version)) {
+      continue;
+    }
+    keyChange = change;
+  }
+  if (!conversationToken || !keyChange) {
+    return null;
+  }
+  return { conversationId, conversationToken, keyChange };
+}
+function getSendFailureCode(encodedEvent) {
+  const payload = getStruct(decodeMessageEvent(encodedEvent), 7);
+  const failure = payload && getStruct(payload, 5);
+  if (!failure) {
+    return null;
+  }
+  return getI32(failure, 1) ?? -1;
+}
+
+function buildMessageContents(text) {
+  const textMessage = /* @__PURE__ */ new Map([
+    [1, tString(text)],
+    [2, tList(ThriftType.Struct)],
+    [3, tList(ThriftType.Struct)],
+    [7, tI32(1)]
+  ]);
+  const contents = /* @__PURE__ */ new Map([
+    [1, tStruct(/* @__PURE__ */ new Map([[1, tStruct(textMessage)]]))]
+  ]);
+  return encodeStruct(contents);
+}
+async function buildMessageEventSignature(context, messageId, conversationKeyVersion, contents) {
+  const signature = await signMessageCreateEvent(
+    {
+      messageId,
+      senderId: context.senderId,
+      conversationId: context.conversationId,
+      conversationKeyVersion,
+      encryptedContents: contents
+    },
+    context.signingPrivateKey
+  );
+  const signatureStruct = /* @__PURE__ */ new Map([
+    [1, tString(b64encode(signature).replace(/=+$/, ""))],
+    [2, tString(context.signingKeyVersion)],
+    [3, tString("7")],
+    [
+      5,
+      tList(ThriftType.Struct, [
+        tStruct(
+          /* @__PURE__ */ new Map([
+            [1, tString(context.senderId)],
+            [2, tString(context.signingKeyVersion)]
+          ])
+        )
+      ])
+    ]
+  ]);
+  return b64encode(encodeStruct(signatureStruct));
+}
+async function buildPlaintextSendMessageVariables(context, text, messageId = randomUUID()) {
+  const contents = buildMessageContents(text);
+  const event = /* @__PURE__ */ new Map([
+    [100, tBinary(contents)],
+    [102, tBool(true)],
+    [105, tBool(false)],
+    [106, tI32(1)]
+  ]);
+  return {
+    conversation_id: context.conversationId,
+    message_id: messageId,
+    conversation_token: null,
+    encoded_message_create_event: b64encode(encodeStruct(event)),
+    encoded_message_event_signature: await buildMessageEventSignature(
+      context,
+      messageId,
+      "null",
+      contents
+    )
+  };
+}
+async function buildSendMessageVariables(context, text, messageId = randomUUID()) {
+  const contents = buildMessageContents(text);
+  const encryptedContents = await secretboxEncrypt(
+    contents,
+    context.conversationKey
+  );
+  const frankingNonce = new Uint8Array(randomBytes(32));
+  const frankingTag = computeFrankingTag(
+    contents,
+    [],
+    frankingNonce,
+    messageId,
+    context.conversationId
+  );
+  const encryptedFrankingNonce = await secretboxEncrypt(
+    frankingNonce,
+    context.conversationKey
+  );
+  const event = /* @__PURE__ */ new Map([
+    [100, tBinary(encryptedContents)],
+    [101, tString(context.conversationKeyVersion)],
+    [102, tBool(true)],
+    [105, tBool(false)],
+    [106, tI32(1)],
+    [
+      108,
+      tStruct(
+        /* @__PURE__ */ new Map([
+          [1, tBinary(frankingTag)],
+          [2, tBinary(encryptedFrankingNonce)]
+        ])
+      )
+    ]
+  ]);
+  const encodedEvent = encodeStruct(event);
+  return {
+    conversation_id: context.conversationId,
+    message_id: messageId,
+    conversation_token: context.conversationToken,
+    encoded_message_create_event: b64encode(encodedEvent),
+    encoded_message_event_signature: await buildMessageEventSignature(
+      context,
+      messageId,
+      context.conversationKeyVersion,
+      encryptedContents
+    )
+  };
+}
+
+function generateUUID() {
+  let dt = (/* @__PURE__ */ new Date()).getTime();
+  const uuid = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(
+    /[xy]/g,
+    function(c) {
+      const r = (dt + Math.random() * 16) % 16 | 0;
+      dt = Math.floor(dt / 16);
+      return (c === "x" ? r : r & 3 | 8).toString(16);
+    }
+  );
+  return uuid;
+}
+async function sendDM(params, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for profile following.");
+  }
+  const messageRequest = apiRequestFactory.createMessageRequest();
+  const uuid = generateUUID();
+  const body = {
+    cards_platform: "Web-12",
+    dm_users: false,
+    include_cards: 1,
+    include_quote_count: true,
+    recipient_ids: false,
+    request_id: uuid,
+    ...params
+  };
+  const res = await requestApi(
+    messageRequest.toRequestUrl(),
+    auth,
+    "POST",
+    new Platform(),
+    new Headers(),
+    bearerToken2,
+    body
+  );
+  if (!res.success) {
+    throw res.err;
+  }
+  if (!res.value) {
+    return null;
+  }
+  return res;
+}
+async function getDmPermissions(recipientIds, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for DM permissions check.");
+  }
+  const permissionsRequest = apiRequestFactory.createDmAvPermissionsRequest();
+  permissionsRequest.variables.recipient_ids = recipientIds;
+  const res = await requestApi(
+    permissionsRequest.toRequestUrl(),
+    auth,
+    "GET",
+    new Platform(),
+    new Headers(),
+    bearerToken2
+  );
+  if (!res.success) {
+    throw res.err;
+  }
+  const results = res.value?.data?.get_av_permissions?.result;
+  if (!results) {
+    return null;
+  }
+  return results.map((result) => ({
+    userId: result.user_id_results.rest_id,
+    canDm: result.can_dm,
+    canCall: result.can_x_call,
+    canCallP2p: result.can_x_call_p2p,
+    errorCode: result.error_code
+  }));
+}
+async function generateXChatToken(auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat token generation.");
+  }
+  const tokenRequest = apiRequestFactory.createGenerateXChatTokenRequest();
+  const body = {
+    variables: "{}"
+  };
+  const res = await requestApi(
+    tokenRequest.toRequestUrl(),
+    auth,
+    "POST",
+    new Platform(),
+    new Headers(),
+    bearerToken2,
+    body
+  );
+  if (!res.success) {
+    throw res.err;
+  }
+  const token = res.value?.data?.user_get_x_chat_auth_token?.token;
+  if (!token) {
+    return null;
+  }
+  return token;
+}
+class XChatSendError extends Error {
+  constructor(code, conversationId) {
+    super(
+      `XChat rejected the message in conversation ${conversationId} (failure code ${code}).`
+    );
+    this.code = code;
+    this.conversationId = conversationId;
+    this.name = "XChatSendError";
+  }
+}
+const xchatSessions = /* @__PURE__ */ new WeakMap();
+const XCHAT_NO_CURSOR = "9223372036854775807";
+async function getAuthUserId(auth) {
+  const cookies = await auth.cookieJar().getCookies("https://x.com");
+  const twid = cookies.find((cookie) => cookie.key === "twid");
+  const match = twid && decodeURIComponent(twid.value).match(/u=(\d+)/);
+  if (!match) {
+    throw new Error(
+      "Could not determine the authenticated user id (twid cookie)."
+    );
+  }
+  return match[1];
+}
+async function getXChatPublicKeys(userIds, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat public keys.");
+  }
+  const keysRequest = apiRequestFactory.createGetPublicKeysRequest();
+  keysRequest.variables.ids = userIds;
+  keysRequest.variables.include_juicebox_tokens = true;
+  const res = await requestApi(
+    keysRequest.toRequestUrl(),
+    auth,
+    "GET",
+    new Platform(),
+    new Headers(),
+    bearerToken2
+  );
+  if (!res.success) {
+    throw res.err;
+  }
+  return res.value ?? null;
+}
+async function unlockXChat(pin, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat unlock.");
+  }
+  const userId = await getAuthUserId(auth);
+  const publicKeys = await getXChatPublicKeys([userId], auth);
+  if (!publicKeys) {
+    throw new Error("Failed to fetch XChat public keys.");
+  }
+  const keys = await recoverXChatKeys(pin, publicKeys);
+  xchatSessions.set(auth, keys);
+  return { userId: keys.userId, keyVersion: keys.keyVersion };
+}
+async function sendXChatDM(params, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat send.");
+  }
+  let session = xchatSessions.get(auth);
+  if (!session) {
+    if (!params.pin) {
+      throw new Error(
+        "XChat is locked. Pass your XChat PIN as params.pin to unlock it."
+      );
+    }
+    await unlockXChat(params.pin, auth);
+    session = xchatSessions.get(auth);
+  }
+  if (!session) {
+    throw new Error("XChat unlock failed.");
+  }
+  const pageRequest = apiRequestFactory.createGetConversationPageRequest();
+  pageRequest.variables.conversation_id = params.conversationId;
+  pageRequest.variables.min_local_sequence_id = XCHAT_NO_CURSOR;
+  pageRequest.variables.min_conversation_key_version = XCHAT_NO_CURSOR;
+  const pageRes = await requestApi(
+    pageRequest.toRequestUrl(),
+    auth,
+    "GET",
+    new Platform(),
+    new Headers(),
+    bearerToken2
+  );
+  if (!pageRes.success) {
+    throw pageRes.err;
+  }
+  const events = pageRes.value?.data?.get_conversation_page?.encoded_message_events;
+  const context = events && getConversationContext(events, params.conversationId, session.userId);
+  const signingContext = {
+    conversationId: params.conversationId,
+    senderId: session.userId,
+    signingKeyVersion: session.keyVersion,
+    signingPrivateKey: session.ecdsaPrivateKey
+  };
+  let variables;
+  if (!context) {
+    variables = await buildPlaintextSendMessageVariables(
+      signingContext,
+      params.text
+    );
+  } else {
+    const wrapped = context.keyChange.wrappedKeysByUser.get(session.userId);
+    if (!wrapped) {
+      return null;
+    }
+    const conversationKey = await unwrapConversationKey(
+      wrapped,
+      session.ecdhPrivateKey
+    );
+    variables = await buildSendMessageVariables(
+      {
+        ...signingContext,
+        conversationToken: context.conversationToken,
+        conversationKey,
+        conversationKeyVersion: context.keyChange.version
+      },
+      params.text
+    );
+  }
+  const sendRequest = apiRequestFactory.createSendMessageCreateRequest();
+  const sendRes = await requestApi(
+    sendRequest.toRequestUrl(),
+    auth,
+    "POST",
+    new Platform(),
+    new Headers(),
+    bearerToken2,
+    { variables: JSON.stringify(variables) }
+  );
+  if (!sendRes.success) {
+    throw sendRes.err;
+  }
+  const encodedEvent = sendRes.value?.data?.xchat_send_create_message_event?.encoded_message_event;
+  const failureCode = encodedEvent ? getSendFailureCode(encodedEvent) : null;
+  if (failureCode !== null) {
+    throw new XChatSendError(failureCode, params.conversationId);
+  }
+  return sendRes.value ? sendRes : null;
+}
+
+const log$3 = debug("twitter-scraper:castle");
 var FieldEncoding = /* @__PURE__ */ ((FieldEncoding2) => {
   FieldEncoding2[FieldEncoding2["Empty"] = -1] = "Empty";
   FieldEncoding2[FieldEncoding2["Marker"] = 1] = "Marker";
@@ -814,7 +2439,7 @@ function generateLocalCastleToken(userAgent, profileOverride) {
   const now = Date.now();
   const profile = { ...DEFAULT_PROFILE, ...profileOverride };
   const initTime = now - randFloat(2 * 60 * 1e3, 30 * 60 * 1e3);
-  log$8("Generating local Castle.io v11 token");
+  log$3("Generating local Castle.io v11 token");
   const deviceFp = buildDeviceFingerprint(initTime, profile, userAgent);
   const browserFp = buildBrowserFingerprint(profile, initTime);
   const timingFp = buildTimingFingerprint(initTime);
@@ -855,677 +2480,13 @@ function generateLocalCastleToken(userAgent, profileOverride) {
   const xored = xorBytes(withChecksum, u8(randomByte));
   const finalPayload = concat(u8(randomByte), xored);
   const token = base64url(finalPayload);
-  log$8(
+  log$3(
     `Generated castle token: ${token.length} chars, cuid: ${tokenUuid.substring(
       0,
       6
     )}...`
   );
   return { token, cuid: tokenUuid };
-}
-
-const log$7 = debug("twitter-scraper:requests");
-async function updateCookieJar(cookieJar, headers) {
-  let setCookieHeaders = [];
-  if (typeof headers.getSetCookie === "function") {
-    setCookieHeaders = headers.getSetCookie();
-  } else {
-    const setCookieHeader = headers.get("set-cookie");
-    if (setCookieHeader) {
-      setCookieHeaders = setCookie.splitCookiesString(setCookieHeader);
-    }
-  }
-  if (setCookieHeaders.length > 0) {
-    for (const cookieStr of setCookieHeaders) {
-      const cookie = Cookie.parse(cookieStr);
-      if (!cookie) {
-        log$7(`Failed to parse cookie: ${cookieStr.substring(0, 100)}`);
-        continue;
-      }
-      if (cookie.maxAge === 0 || cookie.expires && cookie.expires < /* @__PURE__ */ new Date()) {
-        if (cookie.key === "ct0") {
-          log$7(`Skipping deletion of ct0 cookie (Max-Age=0)`);
-        }
-        continue;
-      }
-      try {
-        const url = `${cookie.secure ? "https" : "http"}://${cookie.domain}${cookie.path}`;
-        await cookieJar.setCookie(cookie, url);
-        if (cookie.key === "ct0") {
-          log$7(
-            `Successfully set ct0 cookie with value: ${cookie.value.substring(
-              0,
-              20
-            )}...`
-          );
-        }
-      } catch (err) {
-        log$7(`Failed to set cookie ${cookie.key}: ${err}`);
-        if (cookie.key === "ct0") {
-          log$7(`FAILED to set ct0 cookie! Error: ${err}`);
-        }
-      }
-    }
-  } else if (typeof document !== "undefined") {
-    for (const cookie of document.cookie.split(";")) {
-      const hardCookie = Cookie.parse(cookie);
-      if (hardCookie) {
-        await cookieJar.setCookie(hardCookie, document.location.toString());
-      }
-    }
-  }
-}
-
-const log$6 = debug("twitter-scraper:xpff");
-let isoCrypto = null;
-async function getCrypto() {
-  if (isoCrypto != null) {
-    return isoCrypto;
-  }
-  if (typeof crypto === "undefined") {
-    log$6("Global crypto is undefined, importing from crypto module...");
-    const { webcrypto } = await import('crypto');
-    isoCrypto = webcrypto;
-    return webcrypto;
-  }
-  isoCrypto = crypto;
-  return crypto;
-}
-async function sha256$1(message) {
-  const msgBuffer = new TextEncoder().encode(message);
-  const crypto2 = await getCrypto();
-  const hashBuffer = await crypto2.subtle.digest("SHA-256", msgBuffer);
-  return new Uint8Array(hashBuffer);
-}
-function buf2hex(buffer) {
-  return [...new Uint8Array(buffer)].map((x) => x.toString(16).padStart(2, "0")).join("");
-}
-class XPFFHeaderGenerator {
-  constructor(seed) {
-    this.seed = seed;
-  }
-  async deriveKey(guestId) {
-    const combined = `${this.seed}${guestId}`;
-    const result = await sha256$1(combined);
-    return result;
-  }
-  async generateHeader(plaintext, guestId) {
-    log$6(`Generating XPFF key for guest ID: ${guestId}`);
-    const key = await this.deriveKey(guestId);
-    const crypto2 = await getCrypto();
-    const nonce = crypto2.getRandomValues(new Uint8Array(12));
-    const cipher = await crypto2.subtle.importKey(
-      "raw",
-      key,
-      { name: "AES-GCM" },
-      false,
-      ["encrypt"]
-    );
-    const encrypted = await crypto2.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv: nonce
-      },
-      cipher,
-      new TextEncoder().encode(plaintext)
-    );
-    const combined = new Uint8Array(nonce.length + encrypted.byteLength);
-    combined.set(nonce);
-    combined.set(new Uint8Array(encrypted), nonce.length);
-    const result = buf2hex(combined.buffer);
-    log$6(`XPFF header generated for guest ID ${guestId}: ${result}`);
-    return result;
-  }
-}
-const xpffBaseKey = "0e6be1f1e21ffc33590b888fd4dc81b19713e570e805d4e5df80a493c9571a05";
-function xpffPlain() {
-  const timestamp = Date.now();
-  return JSON.stringify({
-    navigator_properties: {
-      hasBeenActive: "true",
-      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
-      webdriver: "false"
-    },
-    created_at: timestamp
-  });
-}
-async function generateXPFFHeader(guestId) {
-  const generator = new XPFFHeaderGenerator(xpffBaseKey);
-  const plaintext = xpffPlain();
-  return generator.generateHeader(plaintext, guestId);
-}
-
-const log$5 = debug("twitter-scraper:auth");
-function withTransform(fetchFn, transform) {
-  return async (input, init) => {
-    const fetchArgs = await transform?.request?.(input, init) ?? [
-      input,
-      init
-    ];
-    const res = await fetchFn(...fetchArgs);
-    return await transform?.response?.(res) ?? res;
-  };
-}
-class TwitterGuestAuth {
-  constructor(bearerToken, options) {
-    this.options = options;
-    this.fetch = withTransform(options?.fetch ?? fetch, options?.transform);
-    this.rateLimitStrategy = options?.rateLimitStrategy ?? new WaitingRateLimitStrategy();
-    this.bearerToken = bearerToken;
-    this.jar = new CookieJar();
-  }
-  async onRateLimit(event) {
-    await this.rateLimitStrategy.onRateLimit(event);
-  }
-  cookieJar() {
-    return this.jar;
-  }
-  isLoggedIn() {
-    return Promise.resolve(false);
-  }
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  login(_username, _password, _email) {
-    return this.updateGuestToken();
-  }
-  logout() {
-    this.deleteToken();
-    this.jar = new CookieJar();
-    return Promise.resolve();
-  }
-  deleteToken() {
-    delete this.guestToken;
-    delete this.guestCreatedAt;
-  }
-  hasToken() {
-    return this.guestToken != null;
-  }
-  authenticatedAt() {
-    if (this.guestCreatedAt == null) {
-      return null;
-    }
-    return new Date(this.guestCreatedAt);
-  }
-  /**
-   * Install only authentication credentials (bearer token, guest token, cookies)
-   * without browser fingerprint or platform headers. Useful for callers that
-   * build their own header set (e.g. the login flow).
-   */
-  async installAuthCredentials(headers, bearerTokenOverride) {
-    const tokenToUse = bearerTokenOverride ?? this.bearerToken;
-    headers.set("authorization", `Bearer ${tokenToUse}`);
-    if (!bearerTokenOverride) {
-      if (this.shouldUpdate()) {
-        await this.updateGuestToken();
-      }
-      if (this.guestToken) {
-        headers.set("x-guest-token", this.guestToken);
-      }
-    }
-    headers.set("cookie", await this.getCookieString());
-  }
-  async installTo(headers, url, bearerTokenOverride) {
-    await this.installAuthCredentials(headers, bearerTokenOverride);
-    headers.set("user-agent", CHROME_USER_AGENT);
-    if (!headers.has("accept")) {
-      headers.set("accept", "*/*");
-    }
-    headers.set("accept-language", "en-US,en;q=0.9");
-    headers.set("sec-ch-ua", CHROME_SEC_CH_UA);
-    headers.set("sec-ch-ua-mobile", "?0");
-    headers.set("sec-ch-ua-platform", '"Windows"');
-    headers.set("referer", "https://x.com/");
-    headers.set("origin", "https://x.com");
-    headers.set("sec-fetch-site", "same-site");
-    headers.set("sec-fetch-mode", "cors");
-    headers.set("sec-fetch-dest", "empty");
-    headers.set("priority", "u=1, i");
-    if (!headers.has("content-type") && (url.includes("api.x.com/graphql/") || url.includes("x.com/i/api/graphql/"))) {
-      headers.set("content-type", "application/json");
-    }
-    await this.installCsrfToken(headers);
-    if (this.options?.experimental?.xpff) {
-      const guestId = await this.guestId();
-      if (guestId != null) {
-        const xpffHeader = await generateXPFFHeader(guestId);
-        headers.set("x-xp-forwarded-for", xpffHeader);
-      }
-    }
-  }
-  async installCsrfToken(headers) {
-    const cookies = await this.getCookies();
-    const xCsrfToken = cookies.find((cookie) => cookie.key === "ct0");
-    if (xCsrfToken) {
-      headers.set("x-csrf-token", xCsrfToken.value);
-    }
-  }
-  async setCookie(key, value) {
-    const cookie = Cookie.parse(`${key}=${value}`);
-    if (!cookie) {
-      throw new Error("Failed to parse cookie.");
-    }
-    await this.jar.setCookie(cookie, this.getCookieJarUrl());
-    if (typeof document !== "undefined") {
-      document.cookie = cookie.toString();
-    }
-  }
-  async getCookies() {
-    return this.jar.getCookies(this.getCookieJarUrl());
-  }
-  async getCookieString() {
-    const cookies = await this.getCookies();
-    return cookies.map((cookie) => `${cookie.key}=${cookie.value}`).join("; ");
-  }
-  async removeCookie(key) {
-    const store = this.jar.store;
-    const cookies = await this.jar.getCookies(this.getCookieJarUrl());
-    for (const cookie of cookies) {
-      if (!cookie.domain || !cookie.path) continue;
-      await store.removeCookie(cookie.domain, cookie.path, key);
-      if (typeof document !== "undefined") {
-        document.cookie = `${cookie.key}=; Max-Age=0; path=${cookie.path}; domain=${cookie.domain}`;
-      }
-    }
-  }
-  getCookieJarUrl() {
-    return typeof document !== "undefined" ? document.location.toString() : "https://x.com";
-  }
-  async guestId() {
-    const cookies = await this.getCookies();
-    const guestIdCookie = cookies.find((cookie) => cookie.key === "guest_id");
-    return guestIdCookie ? guestIdCookie.value : null;
-  }
-  /**
-   * Updates the authentication state with a new guest token from the Twitter API.
-   */
-  async updateGuestToken() {
-    try {
-      await this.updateGuestTokenCore();
-    } catch (err) {
-      log$5("Failed to update guest token; this may cause issues:", err);
-    }
-  }
-  async updateGuestTokenCore() {
-    const guestActivateUrl = "https://api.x.com/1.1/guest/activate.json";
-    const headers = new Headers({
-      authorization: `Bearer ${this.bearerToken}`,
-      "user-agent": CHROME_USER_AGENT,
-      accept: "*/*",
-      "accept-language": "en-US,en;q=0.9",
-      "content-type": "application/x-www-form-urlencoded",
-      "sec-ch-ua": CHROME_SEC_CH_UA,
-      "sec-ch-ua-mobile": "?0",
-      "sec-ch-ua-platform": '"Windows"',
-      origin: "https://x.com",
-      referer: "https://x.com/",
-      "sec-fetch-site": "same-site",
-      "sec-fetch-mode": "cors",
-      "sec-fetch-dest": "empty",
-      cookie: await this.getCookieString()
-    });
-    log$5(`Making POST request to ${guestActivateUrl}`);
-    const res = await this.fetch(guestActivateUrl, {
-      method: "POST",
-      headers
-    });
-    await updateCookieJar(this.jar, res.headers);
-    if (!res.ok) {
-      throw new AuthenticationError(await res.text());
-    }
-    const o = await flexParseJson(res);
-    if (o == null || o["guest_token"] == null) {
-      throw new AuthenticationError("guest_token not found.");
-    }
-    const newGuestToken = o["guest_token"];
-    if (typeof newGuestToken !== "string") {
-      throw new AuthenticationError("guest_token was not a string.");
-    }
-    this.guestToken = newGuestToken;
-    this.guestCreatedAt = /* @__PURE__ */ new Date();
-    await this.setCookie("gt", newGuestToken);
-    log$5(`Updated guest token (length: ${newGuestToken.length})`);
-  }
-  /**
-   * Returns if the authentication token needs to be updated or not.
-   * @returns `true` if the token needs to be updated; `false` otherwise.
-   */
-  shouldUpdate() {
-    return !this.hasToken() || this.guestCreatedAt != null && this.guestCreatedAt < new Date((/* @__PURE__ */ new Date()).valueOf() - 3 * 60 * 60 * 1e3);
-  }
-}
-
-class Platform {
-  async randomizeCiphers() {
-    const platform = await Platform.importPlatform();
-    await platform?.randomizeCiphers();
-  }
-  static async importPlatform() {
-    {
-      const { platform } = await Promise.resolve().then(function () { return index; });
-      return platform;
-    }
-  }
-}
-
-const log$4 = debug("twitter-scraper:xctxid");
-let linkedom = null;
-async function linkedomImport() {
-  if (!linkedom) {
-    const mod = await import('linkedom');
-    linkedom = mod;
-    return mod;
-  }
-  return linkedom;
-}
-async function parseHTML(html) {
-  if (typeof window !== "undefined") {
-    const { defaultView } = new DOMParser().parseFromString(html, "text/html");
-    if (!defaultView) {
-      throw new Error("Failed to get defaultView from parsed HTML.");
-    }
-    return defaultView;
-  } else {
-    const { DOMParser: DOMParser2 } = await linkedomImport();
-    return new DOMParser2().parseFromString(html, "text/html").defaultView;
-  }
-}
-async function handleXMigration(fetchFn) {
-  const headers = {
-    accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-    "accept-language": "ja",
-    "cache-control": "no-cache",
-    pragma: "no-cache",
-    priority: "u=0, i",
-    "sec-ch-ua": CHROME_SEC_CH_UA,
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "sec-fetch-dest": "document",
-    "sec-fetch-mode": "navigate",
-    "sec-fetch-site": "none",
-    "sec-fetch-user": "?1",
-    "upgrade-insecure-requests": "1",
-    "user-agent": CHROME_USER_AGENT
-  };
-  const response = await fetchFn("https://x.com", {
-    headers
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to fetch X homepage: ${response.statusText}`);
-  }
-  const htmlText = await response.text();
-  let dom = await parseHTML(htmlText);
-  let document = dom.window.document;
-  const migrationRedirectionRegex = new RegExp(
-    "(http(?:s)?://(?:www\\.)?(twitter|x){1}\\.com(/x)?/migrate([/?])?tok=[a-zA-Z0-9%\\-_]+)+",
-    "i"
-  );
-  const metaRefresh = document.querySelector("meta[http-equiv='refresh']");
-  const metaContent = metaRefresh ? metaRefresh.getAttribute("content") || "" : "";
-  const migrationRedirectionUrl = migrationRedirectionRegex.exec(metaContent) || migrationRedirectionRegex.exec(htmlText);
-  if (migrationRedirectionUrl) {
-    const redirectResponse = await fetchFn(migrationRedirectionUrl[0]);
-    if (!redirectResponse.ok) {
-      throw new Error(
-        `Failed to follow migration redirection: ${redirectResponse.statusText}`
-      );
-    }
-    const redirectHtml = await redirectResponse.text();
-    dom = await parseHTML(redirectHtml);
-    document = dom.window.document;
-  }
-  const migrationForm = document.querySelector("form[name='f']") || document.querySelector("form[action='https://x.com/x/migrate']");
-  if (migrationForm) {
-    const url = migrationForm.getAttribute("action") || "https://x.com/x/migrate";
-    const method = migrationForm.getAttribute("method") || "POST";
-    const requestPayload = new FormData();
-    const inputFields = migrationForm.querySelectorAll("input");
-    for (const element of Array.from(inputFields)) {
-      const name = element.getAttribute("name");
-      const value = element.getAttribute("value");
-      if (name && value) {
-        requestPayload.append(name, value);
-      }
-    }
-    const formResponse = await fetchFn(url, {
-      method,
-      body: requestPayload,
-      headers
-    });
-    if (!formResponse.ok) {
-      throw new Error(
-        `Failed to submit migration form: ${formResponse.statusText}`
-      );
-    }
-    const formHtml = await formResponse.text();
-    dom = await parseHTML(formHtml);
-    document = dom.window.document;
-  }
-  return document;
-}
-let cachedDocumentPromise = null;
-let cachedDocumentTimestamp = 0;
-const DOCUMENT_CACHE_TTL = 5 * 60 * 1e3;
-async function getCachedDocument(fetchFn) {
-  const now = Date.now();
-  if (!cachedDocumentPromise || now - cachedDocumentTimestamp > DOCUMENT_CACHE_TTL) {
-    log$4("Fetching fresh x.com document for transaction ID generation");
-    cachedDocumentTimestamp = now;
-    cachedDocumentPromise = handleXMigration(fetchFn).catch((err) => {
-      cachedDocumentPromise = null;
-      throw err;
-    });
-  } else {
-    log$4("Using cached x.com document for transaction ID generation");
-  }
-  return cachedDocumentPromise;
-}
-let ClientTransaction = null;
-async function clientTransaction() {
-  if (!ClientTransaction) {
-    const mod = await import('x-client-transaction-id');
-    ClientTransaction = mod.ClientTransaction;
-    return mod.ClientTransaction;
-  }
-  return ClientTransaction;
-}
-async function generateTransactionId(url, fetchFn, method) {
-  const parsedUrl = new URL(url);
-  const path = parsedUrl.pathname;
-  log$4(`Generating transaction ID for ${method} ${path}`);
-  const document = await getCachedDocument(fetchFn);
-  const ClientTransactionClass = await clientTransaction();
-  const transaction = await ClientTransactionClass.create(document);
-  const transactionId = await transaction.generateTransactionId(method, path);
-  log$4(`Transaction ID: ${transactionId}`);
-  return transactionId;
-}
-
-const CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
-const CHROME_SEC_CH_UA = '"Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144"';
-const CHROME_JA3 = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-10-35-16-11-51-27-65037-43-45-18-23-5-65281-13-17613,4588-29-23-24,0";
-const CHROME_JA4R = "t13d1516h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0017,001b,0023,002b,002d,0033,44cd,fe0d,ff01_0403,0804,0401,0503,0805,0501,0806,0601";
-const CHROME_HTTP2_FINGERPRINT = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p";
-const CHROME_HEADER_ORDER = [
-  // HTTP/2 pseudo-headers (Chrome 144 order: method, authority, scheme, path)
-  ":method",
-  ":authority",
-  ":scheme",
-  ":path",
-  // Chrome Client Hints (mandatory for modern detection bypass)
-  "sec-ch-ua",
-  "sec-ch-ua-mobile",
-  "sec-ch-ua-platform",
-  // Standard browser headers
-  "upgrade-insecure-requests",
-  "user-agent",
-  "accept",
-  "origin",
-  "sec-fetch-site",
-  "sec-fetch-mode",
-  "sec-fetch-user",
-  "sec-fetch-dest",
-  "referer",
-  "accept-encoding",
-  "accept-language",
-  "priority",
-  // Authentication headers
-  "authorization",
-  "x-csrf-token",
-  "x-guest-token",
-  "x-twitter-auth-type",
-  "x-twitter-active-user",
-  "x-twitter-client-language",
-  "x-client-transaction-id",
-  "x-xp-forwarded-for",
-  // POST-specific
-  "content-type",
-  "cookie"
-];
-
-const log$3 = debug("twitter-scraper:api");
-const bearerToken = "AAAAAAAAAAAAAAAAAAAAAFQODgEAAAAAVHTp76lzh3rFzcHbmHVvQxYYpTw%3DckAlMINMjmCwxUcaXbAN4XqJVdgMJaHqNOFgPMK0zN1qLqLQCF";
-const bearerToken2 = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
-async function jitter(maxMs) {
-  const jitter2 = Math.random() * maxMs;
-  await new Promise((resolve) => setTimeout(resolve, jitter2));
-}
-async function requestApi(url, auth, method = "GET", platform = new Platform(), headers = new Headers(), bearerTokenOverride, body) {
-  log$3(`Making ${method} request to ${url}`);
-  await auth.installTo(headers, url, bearerTokenOverride);
-  await platform.randomizeCiphers();
-  if (method == "POST") {
-    headers.set("Content-Type", "application/json");
-  }
-  if (auth instanceof TwitterGuestAuth && auth.options?.experimental?.xClientTransactionId) {
-    const transactionId = await generateTransactionId(
-      url,
-      auth.fetch.bind(auth),
-      method
-    );
-    headers.set("x-client-transaction-id", transactionId);
-  }
-  let res;
-  do {
-    const fetchParameters = [
-      url,
-      {
-        method,
-        headers,
-        body: JSON.stringify(body),
-        credentials: "include"
-      }
-    ];
-    try {
-      res = await auth.fetch(...fetchParameters);
-    } catch (err) {
-      if (!(err instanceof Error)) {
-        throw err;
-      }
-      return {
-        success: false,
-        err
-      };
-    }
-    await updateCookieJar(auth.cookieJar(), res.headers);
-    if (res.status === 429) {
-      log$3("Rate limit hit, waiting for retry...");
-      await auth.onRateLimit({
-        fetchParameters,
-        response: res
-      });
-    }
-  } while (res.status === 429);
-  if (!res.ok) {
-    return {
-      success: false,
-      err: await ApiError.fromResponse(res)
-    };
-  }
-  const value = await flexParseJson(res);
-  if (res.headers.get("x-rate-limit-incoming") == "0") {
-    auth.deleteToken();
-    return { success: true, value };
-  } else {
-    return { success: true, value };
-  }
-}
-async function flexParseJson(res) {
-  try {
-    return await res.json();
-  } catch {
-    log$3("Failed to parse response as JSON, trying text parse...");
-    const text = await res.text();
-    log$3("Response text:", text);
-    return JSON.parse(text);
-  }
-}
-function addApiFeatures(o) {
-  return {
-    ...o,
-    rweb_lists_timeline_redesign_enabled: true,
-    responsive_web_graphql_exclude_directive_enabled: true,
-    verified_phone_label_enabled: false,
-    creator_subscriptions_tweet_preview_api_enabled: true,
-    responsive_web_graphql_timeline_navigation_enabled: true,
-    responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
-    tweetypie_unmention_optimization_enabled: true,
-    responsive_web_edit_tweet_api_enabled: true,
-    graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
-    view_counts_everywhere_api_enabled: true,
-    longform_notetweets_consumption_enabled: true,
-    tweet_awards_web_tipping_enabled: false,
-    freedom_of_speech_not_reach_fetch_enabled: true,
-    standardized_nudges_misinfo: true,
-    longform_notetweets_rich_text_read_enabled: true,
-    responsive_web_enhance_cards_enabled: false,
-    subscriptions_verification_info_enabled: true,
-    subscriptions_verification_info_reason_enabled: true,
-    subscriptions_verification_info_verified_since_enabled: true,
-    super_follow_badge_privacy_enabled: false,
-    super_follow_exclusive_tweet_notifications_enabled: false,
-    super_follow_tweet_api_enabled: false,
-    super_follow_user_api_enabled: false,
-    android_graphql_skip_api_media_color_palette: false,
-    creator_subscriptions_subscription_count_enabled: false,
-    blue_business_profile_image_shape_enabled: false,
-    unified_cards_ad_metadata_container_dynamic_card_content_query_enabled: false
-  };
-}
-function addApiParams(params, includeTweetReplies) {
-  params.set("include_profile_interstitial_type", "1");
-  params.set("include_blocking", "1");
-  params.set("include_blocked_by", "1");
-  params.set("include_followed_by", "1");
-  params.set("include_want_retweets", "1");
-  params.set("include_mute_edge", "1");
-  params.set("include_can_dm", "1");
-  params.set("include_can_media_tag", "1");
-  params.set("include_ext_has_nft_avatar", "1");
-  params.set("include_ext_is_blue_verified", "1");
-  params.set("include_ext_verified_type", "1");
-  params.set("skip_status", "1");
-  params.set("cards_platform", "Web-12");
-  params.set("include_cards", "1");
-  params.set("include_ext_alt_text", "true");
-  params.set("include_ext_limited_action_results", "false");
-  params.set("include_quote_count", "true");
-  params.set("include_reply_count", "1");
-  params.set("tweet_mode", "extended");
-  params.set("include_ext_collab_control", "true");
-  params.set("include_ext_views", "true");
-  params.set("include_entities", "true");
-  params.set("include_user_entities", "true");
-  params.set("include_ext_media_color", "true");
-  params.set("include_ext_media_availability", "true");
-  params.set("include_ext_sensitive_media_warning", "true");
-  params.set("include_ext_trusted_friends_metadata", "true");
-  params.set("send_error_codes", "true");
-  params.set("simple_quoted_tweet", "true");
-  params.set("include_tweet_replies", `${includeTweetReplies}`);
-  params.set(
-    "ext",
-    "mediaStats,highlightedLabel,hasNftAvatar,voiceInfo,birdwatchPivot,enrichments,superFollowMetadata,unmentionInfo,editControl,collab_control,vibe"
-  );
-  return params;
 }
 
 const log$2 = debug("twitter-scraper:auth-user");
@@ -2228,76 +3189,6 @@ Original error: ${message}`
  */
 _TwitterUserAuth.JS_INSTRUMENTATION_MAX_SIZE = 512 * 1024;
 let TwitterUserAuth = _TwitterUserAuth;
-
-const endpoints = {
-  UserTweets: "https://api.x.com/graphql/N2tFDY-MlrLxXJ9F_ZxJGA/UserTweets?variables=%7B%22userId%22%3A%2244196397%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Atrue%2C%22withQuickPromoteEligibilityTweetFields%22%3Atrue%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticlePlainText%22%3Afalse%7D",
-  UserTweetsAndReplies: "https://api.x.com/graphql/2NDLUdBmT_IB5uGwZ3tHRg/UserTweetsAndReplies?variables=%7B%22userId%22%3A%221806359170830172162%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Atrue%2C%22withCommunity%22%3Atrue%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticlePlainText%22%3Afalse%7D",
-  UserLikedTweets: "https://api.x.com/graphql/Pcw-j9lrSeDMmkgnIejJiQ/Likes?variables=%7B%22userId%22%3A%222244196397%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Afalse%2C%22withClientEventToken%22%3Afalse%2C%22withBirdwatchNotes%22%3Afalse%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticlePlainText%22%3Afalse%7D",
-  UserByScreenName: "https://api.x.com/graphql/AWbeRIdkLtqTRN7yL_H8yw/UserByScreenName?variables=%7B%22screen_name%22%3A%22elonmusk%22%2C%22withGrokTranslatedBio%22%3Atrue%7D&features=%7B%22hidden_profile_subscriptions_enabled%22%3Atrue%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22subscriptions_verification_info_is_identity_verified_enabled%22%3Atrue%2C%22subscriptions_verification_info_verified_since_enabled%22%3Atrue%2C%22highlights_tweets_tab_ui_enabled%22%3Atrue%2C%22responsive_web_twitter_article_notes_tab_enabled%22%3Atrue%2C%22subscriptions_feature_can_gift_premium%22%3Atrue%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%7D&fieldToggles=%7B%22withPayments%22%3Afalse%2C%22withAuxiliaryUserLabels%22%3Atrue%7D",
-  TweetDetail: "https://api.x.com/graphql/YCNdW_ZytXfV9YR3cJK9kw/TweetDetail?variables=%7B%22focalTweetId%22%3A%221985465713096794294%22%2C%22with_rux_injections%22%3Afalse%2C%22rankingMode%22%3A%22Relevance%22%2C%22includePromotedContent%22%3Atrue%2C%22withCommunity%22%3Atrue%2C%22withQuickPromoteEligibilityTweetFields%22%3Atrue%2C%22withBirdwatchNotes%22%3Atrue%2C%22withVoice%22%3Atrue%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticleRichContentState%22%3Atrue%2C%22withArticlePlainText%22%3Afalse%2C%22withGrokAnalyze%22%3Afalse%2C%22withDisallowedReplyControls%22%3Afalse%7D",
-  TweetResultByRestId: "https://api.x.com/graphql/4PdbzTmQ5PTjz9RiureISQ/TweetResultByRestId?variables=%7B%22tweetId%22%3A%221985465713096794294%22%2C%22includePromotedContent%22%3Atrue%2C%22withBirdwatchNotes%22%3Atrue%2C%22withVoice%22%3Atrue%2C%22withCommunity%22%3Atrue%7D&features=%7B%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D&fieldToggles=%7B%22withArticleRichContentState%22%3Atrue%2C%22withArticlePlainText%22%3Afalse%7D",
-  ListTweets: "https://api.x.com/graphql/Uv3buKIUElzL3Iuc0L0O5g/ListLatestTweetsTimeline?variables=%7B%22listId%22%3A%221736495155002106192%22%2C%22count%22%3A20%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
-  SearchTimeline: "https://api.x.com/graphql/ML-n2SfAxx5S_9QMqNejbg/SearchTimeline?variables=%7B%22rawQuery%22%3A%22twitter%22%2C%22count%22%3A20%2C%22querySource%22%3A%22typed_query%22%2C%22product%22%3A%22Top%22%2C%22withGrokTranslatedBio%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
-  Followers: "https://api.x.com/graphql/P7m4Qr-rJEB8KUluOenU6A/Followers?variables=%7B%22userId%22%3A%221806359170830172162%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Afalse%2C%22withGrokTranslatedBio%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
-  Following: "https://api.x.com/graphql/T5wihsMTYHncY7BB4YxHSg/Following?variables=%7B%22userId%22%3A%221806359170830172162%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Afalse%2C%22withGrokTranslatedBio%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
-  Retweeters: "https://x.com/i/api/graphql/YJorz0-mVr5zpBcRRMrrsA/Retweeters?variables=%7B%22tweetId%22%3A%221707237519085998222%22%2C%22count%22%3A40%2C%22cursor%22%3A%22HCawq4TSy63krTEAAA%3D%3D%22%2C%22includePromotedContent%22%3Atrue%7D&features=%7B%22responsive_web_graphql_exclude_directive_enabled%22%3Atrue%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_home_pinned_timelines_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22tweetypie_unmention_optimization_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Afalse%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_media_download_video_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
-  Favoriters: "https://x.com/i/api/graphql/8uqZ3OKckjBWnOm-TMyCPA/Favoriters?variables=%7B%22tweetId%22%3A%221707237519085998222%22%2C%22count%22%3A40%2C%22cursor%22%3A%22HCaAgIDd1db2rTEAAA%3D%3D%22%2C%22includePromotedContent%22%3Atrue%7D&features=%7B%22responsive_web_graphql_exclude_directive_enabled%22%3Atrue%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_home_pinned_timelines_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22tweetypie_unmention_optimization_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Afalse%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_media_download_video_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
-  Message: "https://x.com/i/api/1.1/dm/new2.json?ext=mediaColor%2CaltText%2CmediaStats%2ChighlightedLabel%2ChasNftAvatar%2CvoiceInfo%2CbirdwatchPivot%2CsuperFollowMetadata%2CunmentionInfo%2CeditControl&include_ext_alt_text=true&include_ext_limited_action_results=true&include_reply_count=1&tweet_mode=extended&include_ext_views=true&include_groups=true&include_inbox_timelines=true&include_ext_media_color=true&supports_reactions=true",
-  DmAvPermissions: "https://api.x.com/graphql/FCIYt1sea5g3OmMtg3YxFw/DmAvPermissionsQuery?variables=%7B%22recipient_ids%22%3A%5B%221711425617508405248%22%5D%7D",
-  GenerateXChatToken: "https://api.x.com/graphql/Qh3fZRjPPtPoHYR_2sCZsA/GenerateXChatTokenMutation",
-  GetPublicKeys: "https://api.x.com/graphql/C-YphxeIcPLOGtFNGhkuOw/GetPublicKeysQuery?variables=%7B%22ids%22%3A%5B%221721149954838650880%22%5D%2C%22include_juicebox_tokens%22%3Atrue%7D",
-  GetConversationPage: "https://api.x.com/graphql/GX9ZijkxG8AqRMQVD7hMnQ/GetConversationPageQuery?variables=%7B%22conversation_id%22%3A%221711425617508405248%3A1721149954838650880%22%2C%22min_local_sequence_id%22%3Anull%2C%22min_conversation_key_version%22%3Anull%2C%22query_settings%22%3A%7B%22conversation_event_limit%22%3A200%2C%22inbox_conversation_event_limit%22%3A5%2C%22inbox_conversation_limit%22%3A20%2C%22user_event_limit%22%3A500%7D%7D",
-  SendMessageCreate: "https://api.x.com/graphql/TWRPP7gnKwV_R8-tE-Dd3Q/SendMessageCreateMutation"
-};
-class ApiRequest {
-  constructor(info) {
-    this.url = info.url;
-    this.variables = info.variables;
-    this.features = info.features;
-    this.fieldToggles = info.fieldToggles;
-  }
-  toRequestUrl() {
-    const params = new URLSearchParams();
-    if (this.variables) {
-      const variablesStr = stringify(this.variables);
-      if (variablesStr) params.set("variables", variablesStr);
-    }
-    if (this.features) {
-      const featuresStr = stringify(this.features);
-      if (featuresStr) params.set("features", featuresStr);
-    }
-    if (this.fieldToggles) {
-      const fieldTogglesStr = stringify(this.fieldToggles);
-      if (fieldTogglesStr) params.set("fieldToggles", fieldTogglesStr);
-    }
-    return `${this.url}?${params.toString()}`;
-  }
-}
-function parseEndpointExample(example) {
-  const { protocol, host, pathname, searchParams: query } = new URL(example);
-  const base = `${protocol}//${host}${pathname}`;
-  const variables = query.get("variables");
-  const features = query.get("features");
-  const fieldToggles = query.get("fieldToggles");
-  return new ApiRequest({
-    url: base,
-    variables: variables ? JSON.parse(variables) : void 0,
-    features: features ? JSON.parse(features) : void 0,
-    fieldToggles: fieldToggles ? JSON.parse(fieldToggles) : void 0
-  });
-}
-function createApiRequestFactory(endpoints2) {
-  return Object.entries(endpoints2).map(([endpointName, endpointExample]) => {
-    return {
-      [`create${endpointName}Request`]: () => {
-        return parseEndpointExample(endpointExample);
-      }
-    };
-  }).reduce((agg, next) => {
-    return Object.assign(agg, next);
-  });
-}
-const apiRequestFactory = createApiRequestFactory(endpoints);
 
 function getAvatarOriginalSizeUrl(avatarUrl) {
   return avatarUrl ? avatarUrl.replace("_normal", "") : void 0;
@@ -3692,830 +4583,6 @@ async function getFavoriters(id, auth) {
   return favoritersAll;
 }
 
-const subtle = globalThis.crypto.subtle;
-function b64encode(data) {
-  return Buffer.from(data).toString("base64");
-}
-function b64decode(data) {
-  return new Uint8Array(Buffer.from(data, "base64"));
-}
-function b64urlEncode(data) {
-  return Buffer.from(data).toString("base64url");
-}
-function sha256(data) {
-  return new Uint8Array(createHash("sha256").update(data).digest());
-}
-function concatBytes(...parts) {
-  const length = parts.reduce((n, p) => n + p.length, 0);
-  const out = new Uint8Array(length);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-}
-function int32be(value) {
-  const out = new Uint8Array(4);
-  new DataView(out.buffer).setInt32(0, value, false);
-  return out;
-}
-async function ready() {
-  await sodium.ready;
-}
-function publicKeyFromScalar(scalar) {
-  const ecdh = createECDH("prime256v1");
-  ecdh.setPrivateKey(Buffer.from(scalar));
-  return new Uint8Array(ecdh.getPublicKey());
-}
-async function importPrivateKey(scalar, publicSpki, kind) {
-  const publicKey = await subtle.importKey(
-    "spki",
-    publicSpki,
-    { name: kind, namedCurve: "P-256" },
-    true,
-    kind === "ECDH" ? [] : ["verify"]
-  );
-  const jwk = await subtle.exportKey("jwk", publicKey);
-  return subtle.importKey(
-    "jwk",
-    {
-      crv: "P-256",
-      ext: true,
-      kty: "EC",
-      d: b64urlEncode(scalar),
-      x: jwk.x,
-      y: jwk.y
-    },
-    { name: kind, namedCurve: "P-256" },
-    false,
-    kind === "ECDH" ? ["deriveBits"] : ["sign"]
-  );
-}
-function deriveWrapKeyAndIv(sharedSecret, ephemeralPublic) {
-  const digest = sha256(concatBytes(sharedSecret, int32be(1), ephemeralPublic));
-  return { key: digest.slice(0, 16), iv: digest.slice(16, 32) };
-}
-async function unwrapConversationKey(wrapped, ecdhPrivateKey) {
-  const ephemeralPublic = wrapped.slice(0, 65);
-  const ciphertext = wrapped.slice(65);
-  const peerKey = await subtle.importKey(
-    "raw",
-    ephemeralPublic,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    []
-  );
-  const sharedSecret = new Uint8Array(
-    await subtle.deriveBits(
-      { name: "ECDH", public: peerKey },
-      ecdhPrivateKey,
-      256
-    )
-  );
-  const { key, iv } = deriveWrapKeyAndIv(sharedSecret, ephemeralPublic);
-  const aesKey = await subtle.importKey(
-    "raw",
-    key,
-    { name: "AES-GCM" },
-    false,
-    ["decrypt"]
-  );
-  const plaintext = await subtle.decrypt(
-    { name: "AES-GCM", iv },
-    aesKey,
-    ciphertext
-  );
-  return new Uint8Array(plaintext);
-}
-async function secretboxEncrypt(plaintext, conversationKey) {
-  await ready();
-  const nonce = randomBytes(24);
-  const box = sodium.crypto_secretbox_easy(plaintext, nonce, conversationKey);
-  return concatBytes(nonce, box);
-}
-function computeFrankingTag(contents, mediaHashes, frankingNonce, messageId, conversationId) {
-  const encoder = new TextEncoder();
-  const conversationIdBytes = encoder.encode(conversationId);
-  return sha256(
-    concatBytes(
-      encoder.encode("xchat-franking"),
-      sha256(contents),
-      int32be(mediaHashes.length),
-      ...mediaHashes,
-      frankingNonce,
-      encoder.encode(messageId),
-      int32be(conversationIdBytes.length),
-      conversationIdBytes
-    )
-  );
-}
-async function signMessageCreateEvent(input, signingPrivateKey) {
-  const signString = [
-    "MessageCreateEvent",
-    input.messageId,
-    input.senderId,
-    input.conversationId,
-    input.conversationKeyVersion,
-    b64encode(input.encryptedContents)
-  ].join(",");
-  const signature = await subtle.sign(
-    { name: "ECDSA", hash: "SHA-256" },
-    signingPrivateKey,
-    new TextEncoder().encode(signString)
-  );
-  return new Uint8Array(signature);
-}
-
-let sdkPromise;
-function loadSdk() {
-  sdkPromise ?? (sdkPromise = (async () => {
-    const require = createRequire(`${process.cwd()}/noop.js`);
-    const bindingsPath = require.resolve("juicebox-sdk/juicebox-sdk_bg.js");
-    const sdk = await import(bindingsPath);
-    const wasmPath = require.resolve("juicebox-sdk/juicebox-sdk_bg.wasm");
-    const bytes = await readFile(wasmPath);
-    const { instance } = await WebAssembly.instantiate(bytes, {
-      "./juicebox-sdk_bg.js": sdk
-    });
-    sdk.__wbg_set_wasm(instance.exports);
-    return sdk;
-  })());
-  return sdkPromise;
-}
-function b64ToBytes(value) {
-  return new Uint8Array(Buffer.from(value, "base64"));
-}
-async function recoverXChatKeys(pin, response) {
-  const userResult = response.data?.user_results_by_rest_ids?.[0];
-  const keyEntries = userResult?.result?.get_public_keys?.public_keys_with_token_map;
-  if (!userResult || !keyEntries?.length) {
-    throw new Error("No XChat public keys found for this account.");
-  }
-  const entry = keyEntries.reduce(
-    (latest, next) => BigInt(next.public_key_with_metadata.version) > BigInt(latest.public_key_with_metadata.version) ? next : latest
-  );
-  const { public_key_with_metadata: metadata, token_map: tokenMap } = entry;
-  const keyVersion = metadata.version;
-  const ecdhSpki = b64ToBytes(metadata.public_key.public_key);
-  const signingSpkiB64 = metadata.public_key.signing_public_key;
-  if (!signingSpkiB64) {
-    throw new Error("Account has no XChat signing key registered.");
-  }
-  const signingSpki = b64ToBytes(signingSpkiB64);
-  const sdk = await loadSdk();
-  const configuration = new sdk.Configuration(
-    JSON.parse(tokenMap.key_store_token_map_json)
-  );
-  const tokensByRealm = new Map(
-    tokenMap.token_map.map((t) => [t.key, t.value.token])
-  );
-  const previousGlobal = globalThis.JuiceboxGetAuthToken;
-  globalThis.JuiceboxGetAuthToken = async (realmId) => {
-    const hex = Buffer.from(realmId).toString("hex");
-    const token = tokensByRealm.get(hex);
-    if (!token) {
-      throw new Error(`No Juicebox auth token for realm ${hex}`);
-    }
-    return token;
-  };
-  let secret;
-  try {
-    const client = new sdk.Client(configuration, []);
-    secret = await client.recover(
-      new TextEncoder().encode(pin),
-      new Uint8Array()
-    );
-  } finally {
-    if (previousGlobal === void 0) {
-      delete globalThis.JuiceboxGetAuthToken;
-    } else {
-      globalThis.JuiceboxGetAuthToken = previousGlobal;
-    }
-  }
-  if (secret.length !== 64) {
-    throw new Error(
-      `Unexpected XChat recovered secret length ${secret.length} (expected 64).`
-    );
-  }
-  const halves = [secret.slice(0, 32), secret.slice(32, 64)];
-  const ecdhPoint = ecdhSpki.slice(-65);
-  const signingPoint = signingSpki.slice(-65);
-  const ecdhScalar = halves.find(
-    (half) => Buffer.from(publicKeyFromScalar(half)).equals(ecdhPoint)
-  );
-  const signingScalar = halves.find(
-    (half) => Buffer.from(publicKeyFromScalar(half)).equals(signingPoint)
-  );
-  if (!ecdhScalar || !signingScalar) {
-    throw new Error("Recovered XChat secret does not match the public keys.");
-  }
-  return {
-    userId: userResult.rest_id,
-    keyVersion,
-    ecdhPrivateKey: await importPrivateKey(ecdhScalar, ecdhSpki, "ECDH"),
-    ecdsaPrivateKey: await importPrivateKey(
-      signingScalar,
-      signingSpki,
-      "ECDSA"
-    )
-  };
-}
-
-var ThriftType = /* @__PURE__ */ ((ThriftType2) => {
-  ThriftType2[ThriftType2["Stop"] = 0] = "Stop";
-  ThriftType2[ThriftType2["Bool"] = 2] = "Bool";
-  ThriftType2[ThriftType2["Byte"] = 3] = "Byte";
-  ThriftType2[ThriftType2["I16"] = 6] = "I16";
-  ThriftType2[ThriftType2["I32"] = 8] = "I32";
-  ThriftType2[ThriftType2["I64"] = 10] = "I64";
-  ThriftType2[ThriftType2["String"] = 11] = "String";
-  ThriftType2[ThriftType2["Struct"] = 12] = "Struct";
-  ThriftType2[ThriftType2["Map"] = 13] = "Map";
-  ThriftType2[ThriftType2["Set"] = 14] = "Set";
-  ThriftType2[ThriftType2["List"] = 15] = "List";
-  return ThriftType2;
-})(ThriftType || {});
-class ThriftError extends Error {
-}
-class Reader {
-  constructor(buf) {
-    this.buf = buf;
-    this.offset = 0;
-  }
-  get position() {
-    return this.offset;
-  }
-  byte() {
-    if (this.offset >= this.buf.length) {
-      throw new ThriftError("Unexpected end of Thrift data");
-    }
-    return this.buf[this.offset++];
-  }
-  bytes(length) {
-    if (this.offset + length > this.buf.length) {
-      throw new ThriftError("Unexpected end of Thrift data");
-    }
-    const out = this.buf.subarray(this.offset, this.offset + length);
-    this.offset += length;
-    return out;
-  }
-  i16() {
-    const b = this.bytes(2);
-    return b[0] << 8 | b[1];
-  }
-  i32() {
-    const b = this.bytes(4);
-    return (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) >>> 0 | 0;
-  }
-  i64() {
-    const b = this.bytes(8);
-    let v = 0n;
-    for (const byte of b) {
-      v = v << 8n | BigInt(byte);
-    }
-    return BigInt.asIntN(64, v);
-  }
-  value(type) {
-    switch (type) {
-      case 2 /* Bool */:
-        return { type, value: this.byte() !== 0 };
-      case 3 /* Byte */:
-        return { type, value: this.byte() };
-      case 6 /* I16 */:
-        return { type, value: this.i16() };
-      case 8 /* I32 */:
-        return { type, value: this.i32() };
-      case 10 /* I64 */:
-        return { type, value: this.i64() };
-      case 11 /* String */:
-        return { type, value: this.bytes(this.i32()) };
-      case 12 /* Struct */:
-        return { type, value: this.struct() };
-      case 15 /* List */:
-      case 14 /* Set */: {
-        const elementType = this.byte();
-        const count = this.i32();
-        const elements = [];
-        for (let i = 0; i < count; i++) {
-          elements.push(this.value(elementType));
-        }
-        return { type, value: { elementType, elements } };
-      }
-      case 13 /* Map */: {
-        const keyType = this.byte();
-        const valueType = this.byte();
-        const count = this.i32();
-        const entries = [];
-        for (let i = 0; i < count; i++) {
-          entries.push([this.value(keyType), this.value(valueType)]);
-        }
-        return { type, value: { keyType, valueType, entries } };
-      }
-      default:
-        throw new ThriftError(`Unsupported Thrift type ${type}`);
-    }
-  }
-  struct() {
-    const out = /* @__PURE__ */ new Map();
-    for (; ; ) {
-      const type = this.byte();
-      if (type === 0 /* Stop */) {
-        return out;
-      }
-      const id = this.i16();
-      out.set(id, this.value(type));
-    }
-  }
-}
-function decodeStruct(buf) {
-  return new Reader(buf).struct();
-}
-class Writer {
-  constructor() {
-    this.chunks = [];
-  }
-  push(...values) {
-    this.chunks.push(new Uint8Array(values));
-  }
-  byte(v) {
-    this.push(v & 255);
-  }
-  bytes(v) {
-    this.chunks.push(v);
-  }
-  i16(v) {
-    this.push(v >> 8 & 255, v & 255);
-  }
-  i32(v) {
-    this.push(v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255);
-  }
-  i64(v) {
-    const u = BigInt.asUintN(64, v);
-    for (let shift = 56n; shift >= 0n; shift -= 8n) {
-      this.push(Number(u >> shift & 0xffn));
-    }
-  }
-  value(v) {
-    switch (v.type) {
-      case 2 /* Bool */:
-        this.byte(v.value ? 1 : 0);
-        return;
-      case 3 /* Byte */:
-        this.byte(v.value);
-        return;
-      case 6 /* I16 */:
-        this.i16(v.value);
-        return;
-      case 8 /* I32 */:
-        this.i32(v.value);
-        return;
-      case 10 /* I64 */:
-        this.i64(v.value);
-        return;
-      case 11 /* String */:
-        this.i32(v.value.length);
-        this.bytes(v.value);
-        return;
-      case 12 /* Struct */:
-        this.struct(v.value);
-        return;
-      case 15 /* List */:
-      case 14 /* Set */:
-        this.byte(v.value.elementType);
-        this.i32(v.value.elements.length);
-        for (const element of v.value.elements) {
-          this.value(element);
-        }
-        return;
-      case 13 /* Map */:
-        this.byte(v.value.keyType);
-        this.byte(v.value.valueType);
-        this.i32(v.value.entries.length);
-        for (const [key, val] of v.value.entries) {
-          this.value(key);
-          this.value(val);
-        }
-        return;
-    }
-  }
-  struct(s) {
-    for (const [id, v] of s) {
-      this.byte(v.type);
-      this.i16(id);
-      this.value(v);
-    }
-    this.byte(0 /* Stop */);
-  }
-  concat() {
-    const length = this.chunks.reduce((n, c) => n + c.length, 0);
-    const out = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of this.chunks) {
-      out.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return out;
-  }
-}
-function encodeStruct(s) {
-  const writer = new Writer();
-  writer.struct(s);
-  return writer.concat();
-}
-function tBool(value) {
-  return { type: 2 /* Bool */, value };
-}
-function tI32(value) {
-  return { type: 8 /* I32 */, value };
-}
-function tBinary(value) {
-  return { type: 11 /* String */, value };
-}
-function tString(value) {
-  return { type: 11 /* String */, value: new TextEncoder().encode(value) };
-}
-function tStruct(value) {
-  return { type: 12 /* Struct */, value };
-}
-function tList(elementType, elements = []) {
-  return { type: 15 /* List */, value: { elementType, elements } };
-}
-function getString(s, id) {
-  const f = s.get(id);
-  if (f?.type === 11 /* String */) {
-    return new TextDecoder().decode(f.value);
-  }
-  return void 0;
-}
-function getStruct(s, id) {
-  const f = s.get(id);
-  return f?.type === 12 /* Struct */ ? f.value : void 0;
-}
-function getList(s, id) {
-  const f = s.get(id);
-  return f?.type === 15 /* List */ || f?.type === 14 /* Set */ ? f.value : void 0;
-}
-
-function decodeMessageEvent(encoded) {
-  return decodeStruct(b64decode(encoded));
-}
-function getKeyChange(event) {
-  const payload = getStruct(event, 7);
-  const keyChange = payload && getStruct(payload, 3);
-  if (!keyChange) {
-    return null;
-  }
-  const inner = getStruct(keyChange, 1) ?? keyChange;
-  const version = getString(inner, 1);
-  const participants = getList(inner, 2);
-  if (!version || !participants) {
-    return null;
-  }
-  const wrappedKeysByUser = /* @__PURE__ */ new Map();
-  for (const participant of participants.elements) {
-    if (participant.type !== ThriftType.Struct) {
-      continue;
-    }
-    const userId = getString(participant.value, 1);
-    const wrapped = getString(participant.value, 2);
-    if (userId && wrapped) {
-      wrappedKeysByUser.set(userId, b64decode(wrapped));
-    }
-  }
-  return { version, wrappedKeysByUser };
-}
-function isNewerVersion(candidate, current) {
-  if (candidate.length !== current.length) {
-    return candidate.length > current.length;
-  }
-  return candidate > current;
-}
-function getConversationContext(encodedEvents, conversationId, senderId) {
-  let conversationToken;
-  let keyChange = null;
-  for (const encoded of encodedEvents) {
-    const event = decodeMessageEvent(encoded);
-    if (getString(event, 4) !== conversationId) {
-      continue;
-    }
-    conversationToken ?? (conversationToken = getString(event, 5));
-    const change = getKeyChange(event);
-    if (!change || !change.wrappedKeysByUser.has(senderId)) {
-      continue;
-    }
-    if (keyChange && !isNewerVersion(change.version, keyChange.version)) {
-      continue;
-    }
-    keyChange = change;
-  }
-  if (!conversationToken || !keyChange) {
-    return null;
-  }
-  return { conversationId, conversationToken, keyChange };
-}
-
-function buildMessageContents(text) {
-  const textMessage = /* @__PURE__ */ new Map([
-    [1, tString(text)],
-    [2, tList(ThriftType.Struct)],
-    [3, tList(ThriftType.Struct)],
-    [7, tI32(1)]
-  ]);
-  const contents = /* @__PURE__ */ new Map([
-    [1, tStruct(/* @__PURE__ */ new Map([[1, tStruct(textMessage)]]))]
-  ]);
-  return encodeStruct(contents);
-}
-async function buildSendMessageVariables(context, text, messageId = randomUUID()) {
-  const contents = buildMessageContents(text);
-  const encryptedContents = await secretboxEncrypt(
-    contents,
-    context.conversationKey
-  );
-  const frankingNonce = new Uint8Array(randomBytes(32));
-  const frankingTag = computeFrankingTag(
-    contents,
-    [],
-    frankingNonce,
-    messageId,
-    context.conversationId
-  );
-  const encryptedFrankingNonce = await secretboxEncrypt(
-    frankingNonce,
-    context.conversationKey
-  );
-  const event = /* @__PURE__ */ new Map([
-    [100, tBinary(encryptedContents)],
-    [101, tString(context.conversationKeyVersion)],
-    [102, tBool(true)],
-    [105, tBool(false)],
-    [106, tI32(1)],
-    [
-      108,
-      tStruct(
-        /* @__PURE__ */ new Map([
-          [1, tBinary(frankingTag)],
-          [2, tBinary(encryptedFrankingNonce)]
-        ])
-      )
-    ]
-  ]);
-  const encodedEvent = encodeStruct(event);
-  const signature = await signMessageCreateEvent(
-    {
-      messageId,
-      senderId: context.senderId,
-      conversationId: context.conversationId,
-      conversationKeyVersion: context.conversationKeyVersion,
-      encryptedContents
-    },
-    context.signingPrivateKey
-  );
-  const signatureStruct = /* @__PURE__ */ new Map([
-    [1, tString(b64encode(signature).replace(/=+$/, ""))],
-    [2, tString(context.signingKeyVersion)],
-    [3, tString("7")],
-    [
-      5,
-      tList(ThriftType.Struct, [
-        tStruct(
-          /* @__PURE__ */ new Map([
-            [1, tString(context.senderId)],
-            [2, tString(context.signingKeyVersion)]
-          ])
-        )
-      ])
-    ]
-  ]);
-  const encodedSignature = encodeStruct(signatureStruct);
-  return {
-    conversation_id: context.conversationId,
-    message_id: messageId,
-    conversation_token: context.conversationToken,
-    encoded_message_create_event: b64encode(encodedEvent),
-    encoded_message_event_signature: b64encode(encodedSignature)
-  };
-}
-
-function generateUUID() {
-  let dt = (/* @__PURE__ */ new Date()).getTime();
-  const uuid = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(
-    /[xy]/g,
-    function(c) {
-      const r = (dt + Math.random() * 16) % 16 | 0;
-      dt = Math.floor(dt / 16);
-      return (c === "x" ? r : r & 3 | 8).toString(16);
-    }
-  );
-  return uuid;
-}
-async function sendDM(params, auth) {
-  if (!auth.isLoggedIn()) {
-    throw new Error("Scraper is not logged-in for profile following.");
-  }
-  const messageRequest = apiRequestFactory.createMessageRequest();
-  const uuid = generateUUID();
-  const body = {
-    cards_platform: "Web-12",
-    dm_users: false,
-    include_cards: 1,
-    include_quote_count: true,
-    recipient_ids: false,
-    request_id: uuid,
-    ...params
-  };
-  const res = await requestApi(
-    messageRequest.toRequestUrl(),
-    auth,
-    "POST",
-    new Platform(),
-    new Headers(),
-    bearerToken2,
-    body
-  );
-  if (!res.success) {
-    throw res.err;
-  }
-  if (!res.value) {
-    return null;
-  }
-  return res;
-}
-async function getDmPermissions(recipientIds, auth) {
-  if (!auth.isLoggedIn()) {
-    throw new Error("Scraper is not logged-in for DM permissions check.");
-  }
-  const permissionsRequest = apiRequestFactory.createDmAvPermissionsRequest();
-  permissionsRequest.variables.recipient_ids = recipientIds;
-  const res = await requestApi(
-    permissionsRequest.toRequestUrl(),
-    auth,
-    "GET",
-    new Platform(),
-    new Headers(),
-    bearerToken2
-  );
-  if (!res.success) {
-    throw res.err;
-  }
-  const results = res.value?.data?.get_av_permissions?.result;
-  if (!results) {
-    return null;
-  }
-  return results.map((result) => ({
-    userId: result.user_id_results.rest_id,
-    canDm: result.can_dm,
-    canCall: result.can_x_call,
-    canCallP2p: result.can_x_call_p2p,
-    errorCode: result.error_code
-  }));
-}
-async function generateXChatToken(auth) {
-  if (!auth.isLoggedIn()) {
-    throw new Error("Scraper is not logged-in for XChat token generation.");
-  }
-  const tokenRequest = apiRequestFactory.createGenerateXChatTokenRequest();
-  const body = {
-    variables: "{}"
-  };
-  const res = await requestApi(
-    tokenRequest.toRequestUrl(),
-    auth,
-    "POST",
-    new Platform(),
-    new Headers(),
-    bearerToken2,
-    body
-  );
-  if (!res.success) {
-    throw res.err;
-  }
-  const token = res.value?.data?.user_get_x_chat_auth_token?.token;
-  if (!token) {
-    return null;
-  }
-  return token;
-}
-const xchatSessions = /* @__PURE__ */ new WeakMap();
-const XCHAT_NO_CURSOR = "9223372036854775807";
-async function getAuthUserId(auth) {
-  const cookies = await auth.cookieJar().getCookies("https://x.com");
-  const twid = cookies.find((cookie) => cookie.key === "twid");
-  const match = twid && decodeURIComponent(twid.value).match(/u=(\d+)/);
-  if (!match) {
-    throw new Error(
-      "Could not determine the authenticated user id (twid cookie)."
-    );
-  }
-  return match[1];
-}
-async function getXChatPublicKeys(userIds, auth) {
-  if (!auth.isLoggedIn()) {
-    throw new Error("Scraper is not logged-in for XChat public keys.");
-  }
-  const keysRequest = apiRequestFactory.createGetPublicKeysRequest();
-  keysRequest.variables.ids = userIds;
-  keysRequest.variables.include_juicebox_tokens = true;
-  const res = await requestApi(
-    keysRequest.toRequestUrl(),
-    auth,
-    "GET",
-    new Platform(),
-    new Headers(),
-    bearerToken2
-  );
-  if (!res.success) {
-    throw res.err;
-  }
-  return res.value ?? null;
-}
-async function unlockXChat(pin, auth) {
-  if (!auth.isLoggedIn()) {
-    throw new Error("Scraper is not logged-in for XChat unlock.");
-  }
-  const userId = await getAuthUserId(auth);
-  const publicKeys = await getXChatPublicKeys([userId], auth);
-  if (!publicKeys) {
-    throw new Error("Failed to fetch XChat public keys.");
-  }
-  const keys = await recoverXChatKeys(pin, publicKeys);
-  xchatSessions.set(auth, keys);
-  return { userId: keys.userId, keyVersion: keys.keyVersion };
-}
-async function sendXChatDM(params, auth) {
-  if (!auth.isLoggedIn()) {
-    throw new Error("Scraper is not logged-in for XChat send.");
-  }
-  let session = xchatSessions.get(auth);
-  if (!session) {
-    if (!params.pin) {
-      throw new Error(
-        "XChat is locked. Pass your XChat PIN as params.pin to unlock it."
-      );
-    }
-    await unlockXChat(params.pin, auth);
-    session = xchatSessions.get(auth);
-  }
-  if (!session) {
-    throw new Error("XChat unlock failed.");
-  }
-  const pageRequest = apiRequestFactory.createGetConversationPageRequest();
-  pageRequest.variables.conversation_id = params.conversationId;
-  pageRequest.variables.min_local_sequence_id = XCHAT_NO_CURSOR;
-  pageRequest.variables.min_conversation_key_version = XCHAT_NO_CURSOR;
-  const pageRes = await requestApi(
-    pageRequest.toRequestUrl(),
-    auth,
-    "GET",
-    new Platform(),
-    new Headers(),
-    bearerToken2
-  );
-  if (!pageRes.success) {
-    throw pageRes.err;
-  }
-  const events = pageRes.value?.data?.get_conversation_page?.encoded_message_events;
-  const context = events && getConversationContext(events, params.conversationId, session.userId);
-  if (!context) {
-    return null;
-  }
-  const wrapped = context.keyChange.wrappedKeysByUser.get(session.userId);
-  if (!wrapped) {
-    return null;
-  }
-  const conversationKey = await unwrapConversationKey(
-    wrapped,
-    session.ecdhPrivateKey
-  );
-  const variables = await buildSendMessageVariables(
-    {
-      conversationId: context.conversationId,
-      conversationToken: context.conversationToken,
-      conversationKey,
-      conversationKeyVersion: context.keyChange.version,
-      senderId: session.userId,
-      signingKeyVersion: session.keyVersion,
-      signingPrivateKey: session.ecdsaPrivateKey
-    },
-    params.text
-  );
-  const sendRequest = apiRequestFactory.createSendMessageCreateRequest();
-  const sendRes = await requestApi(
-    sendRequest.toRequestUrl(),
-    auth,
-    "POST",
-    new Platform(),
-    new Headers(),
-    bearerToken2,
-    { variables: JSON.stringify(variables) }
-  );
-  if (!sendRes.success) {
-    throw sendRes.err;
-  }
-  return sendRes.value ? sendRes : null;
-}
-
 async function* getDmConversationMessagesGenerator(conversationId, maxMessages, initialCursor, fetchFunc) {
   let nMessages = 0;
   let cursor = initialCursor;
@@ -5089,6 +5156,16 @@ class Scraper {
     return generateXChatToken(this.auth[authIndex]);
   }
   /**
+   * Fetches the XChat public keys of the given users. The response also holds
+   * Juicebox recovery tokens for each key: don't log or share it unfiltered.
+   * @param userIds The IDs of the users.
+   * @param authIndex The Index of the auth to use.
+   * @returns The raw response, or `null` if it was empty.
+   */
+  getXChatPublicKeys(userIds, authIndex) {
+    return getXChatPublicKeys(userIds, this.auth[authIndex]);
+  }
+  /**
    * Unlocks XChat for the authenticated account by recovering its private keys
    * with the XChat PIN. Required before {@link sendXChatDM}. The PIN is never
    * stored; the recovered keys stay in memory for this auth instance.
@@ -5100,12 +5177,13 @@ class Scraper {
     return unlockXChat(pin, this.auth[authIndex]);
   }
   /**
-   * Sends an end-to-end encrypted XChat direct message in an existing
-   * conversation. On the first call for an auth instance, `params.pin` is used
+   * Sends an XChat direct message, starting a plaintext message request when
+   * the conversation has no encryption key and using end-to-end encryption
+   * otherwise. On the first call for an auth instance, `params.pin` is used
    * to unlock XChat (see {@link unlockXChat}); later calls don't need it.
    * @param params The conversation id, the message text, and optionally the XChat PIN.
    * @param authIndex The Index of the auth to use.
-   * @returns The send response, or `null` if the conversation context was unavailable.
+   * @returns The send response, or `null` if the response was empty or the sender's conversation key was unavailable.
    */
   sendXChatDM(params, authIndex) {
     return sendXChatDM(params, this.auth[authIndex]);
@@ -5313,5 +5391,5 @@ var index = /*#__PURE__*/Object.freeze({
   platform: platform
 });
 
-export { ApiError, AuthenticationError, ErrorRateLimitStrategy, Scraper, SearchMode, WaitingRateLimitStrategy, randomizeBrowserProfile };
+export { ApiError, AuthenticationError, ErrorRateLimitStrategy, Scraper, SearchMode, WaitingRateLimitStrategy, XChatSendError, randomizeBrowserProfile };
 //# sourceMappingURL=index.mjs.map

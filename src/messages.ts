@@ -15,9 +15,16 @@ import {
   XChatPublicKeysResponse,
   XChatRecoveredKeys,
 } from './xchat/keys';
-import { getConversationContext } from './xchat/conversation';
+import {
+  getConversationContext,
+  getSendFailureCode,
+} from './xchat/conversation';
 import { unwrapConversationKey } from './xchat/crypto';
-import { buildSendMessageVariables } from './xchat/message';
+import {
+  buildPlaintextSendMessageVariables,
+  buildSendMessageVariables,
+  SendMessageVariables,
+} from './xchat/message';
 
 export interface Retweet {
   name?: string;
@@ -224,6 +231,19 @@ export interface XChatUnlockResult {
   keyVersion: string;
 }
 
+/**
+ * X accepted the request but rejected the message: the response event holds a
+ * failure code instead of the stored message, so nothing was delivered.
+ */
+export class XChatSendError extends Error {
+  constructor(readonly code: number, readonly conversationId: string) {
+    super(
+      `XChat rejected the message in conversation ${conversationId} (failure code ${code}).`,
+    );
+    this.name = 'XChatSendError';
+  }
+}
+
 const xchatSessions = new WeakMap<TwitterAuth, XChatRecoveredKeys>();
 
 const XCHAT_NO_CURSOR = '9223372036854775807';
@@ -297,10 +317,12 @@ export async function unlockXChat(
 }
 
 /**
- * Sends an end-to-end encrypted XChat direct message in an existing
- * conversation. On the first call for an auth instance, `params.pin` is used
- * to recover the account's private keys (see {@link unlockXChat}); later
- * calls reuse the in-memory keys and don't need the PIN.
+ * Sends an XChat direct message. Existing conversations use end-to-end
+ * encryption; a conversation without a key event is started with the same
+ * plaintext message-request event as the X web client. On the first call for
+ * an auth instance, `params.pin` is used to recover the account's private keys
+ * (see {@link unlockXChat}); later calls reuse the in-memory keys and don't
+ * need the PIN.
  */
 export async function sendXChatDM(
   params: { conversationId: string; text: string; pin?: string },
@@ -349,31 +371,39 @@ export async function sendXChatDM(
   const context =
     events &&
     getConversationContext(events, params.conversationId, session.userId);
+  const signingContext = {
+    conversationId: params.conversationId,
+    senderId: session.userId,
+    signingKeyVersion: session.keyVersion,
+    signingPrivateKey: session.ecdsaPrivateKey,
+  };
+
+  let variables: SendMessageVariables;
   if (!context) {
-    return null;
-  }
+    variables = await buildPlaintextSendMessageVariables(
+      signingContext,
+      params.text,
+    );
+  } else {
+    const wrapped = context.keyChange.wrappedKeysByUser.get(session.userId);
+    if (!wrapped) {
+      return null;
+    }
+    const conversationKey = await unwrapConversationKey(
+      wrapped,
+      session.ecdhPrivateKey,
+    );
 
-  const wrapped = context.keyChange.wrappedKeysByUser.get(session.userId);
-  if (!wrapped) {
-    return null;
+    variables = await buildSendMessageVariables(
+      {
+        ...signingContext,
+        conversationToken: context.conversationToken,
+        conversationKey,
+        conversationKeyVersion: context.keyChange.version,
+      },
+      params.text,
+    );
   }
-  const conversationKey = await unwrapConversationKey(
-    wrapped,
-    session.ecdhPrivateKey,
-  );
-
-  const variables = await buildSendMessageVariables(
-    {
-      conversationId: context.conversationId,
-      conversationToken: context.conversationToken,
-      conversationKey,
-      conversationKeyVersion: context.keyChange.version,
-      senderId: session.userId,
-      signingKeyVersion: session.keyVersion,
-      signingPrivateKey: session.ecdsaPrivateKey,
-    },
-    params.text,
-  );
 
   const sendRequest = apiRequestFactory.createSendMessageCreateRequest();
   const sendRes = await requestApi<XChatSendMessageResponse>(
@@ -387,6 +417,13 @@ export async function sendXChatDM(
   );
   if (!sendRes.success) {
     throw sendRes.err;
+  }
+
+  const encodedEvent =
+    sendRes.value?.data?.xchat_send_create_message_event?.encoded_message_event;
+  const failureCode = encodedEvent ? getSendFailureCode(encodedEvent) : null;
+  if (failureCode !== null) {
+    throw new XChatSendError(failureCode, params.conversationId);
   }
 
   return sendRes.value ? sendRes : null;

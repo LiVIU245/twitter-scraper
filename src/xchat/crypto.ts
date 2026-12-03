@@ -250,23 +250,29 @@ export interface MessageSignatureInput {
   encryptedContents: Uint8Array;
 }
 
-/** Signs a MessageCreateEvent; returns the raw 64-byte r‖s signature. */
-export async function signMessageCreateEvent(
-  input: MessageSignatureInput,
-  signingPrivateKey: CryptoKey,
-): Promise<Uint8Array> {
-  const signString = [
+/** The text a MessageCreateEvent signature is computed over. */
+export function messageSignatureString(input: MessageSignatureInput): string {
+  return [
     'MessageCreateEvent',
     input.messageId,
     input.senderId,
     input.conversationId,
     input.conversationKeyVersion,
-    b64encode(input.encryptedContents),
+    // Unpadded: the web client strips '=' here, and X rejects the event
+    // (failure code 13) if the padded form is signed.
+    b64encode(input.encryptedContents).replace(/=+$/, ''),
   ].join(',');
+}
+
+/** Signs a MessageCreateEvent; returns the raw 64-byte r‖s signature. */
+export async function signMessageCreateEvent(
+  input: MessageSignatureInput,
+  signingPrivateKey: CryptoKey,
+): Promise<Uint8Array> {
   const signature = await subtle.sign(
     { name: 'ECDSA', hash: 'SHA-256' },
     signingPrivateKey,
-    new TextEncoder().encode(signString),
+    new TextEncoder().encode(messageSignatureString(input)),
   );
   return new Uint8Array(signature);
 }

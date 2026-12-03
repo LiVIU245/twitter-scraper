@@ -44,6 +44,7 @@
     "lint": "eslint src/",
     "lint:fix": "eslint src/ --fix",
     "prepare": "husky install",
+    "xchat": "tsx scripts/xchat.ts",
     "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --runInBand --forceExit"
   },
   "dependencies": {
@@ -99,6 +100,7 @@
     "rollup-plugin-dts": "^6.1.1",
     "rollup-plugin-esbuild": "^6.1.1",
     "ts-jest": "^29.1.0",
+    "tsx": "^4.23.15",
     "typedoc": "^0.27.6",
     "typescript": "^5.0.4"
   },

@@ -316,6 +316,11 @@ export function getList(
     : undefined;
 }
 
+export function getI32(s: ThriftStruct, id: number): number | undefined {
+  const f = s.get(id);
+  return f?.type === ThriftType.I32 ? f.value : undefined;
+}
+
 export function getI64(s: ThriftStruct, id: number): bigint | undefined {
   const f = s.get(id);
   return f?.type === ThriftType.I64 ? f.value : undefined;

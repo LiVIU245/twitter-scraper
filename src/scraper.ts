@@ -49,11 +49,13 @@ import {
 import fetch from 'cross-fetch';
 import { getRetweets, Retweet } from './retweets';
 import { getFavoriters } from './favoriters';
+import type { XChatPublicKeysResponse } from './xchat/keys';
 import {
   sendDM,
   getDmPermissions,
   DmPermission,
   generateXChatToken,
+  getXChatPublicKeys,
   unlockXChat,
   sendXChatDM,
   XChatUnlockResult,
@@ -566,6 +568,20 @@ export class Scraper {
   }
 
   /**
+   * Fetches the XChat public keys of the given users. The response also holds
+   * Juicebox recovery tokens for each key: don't log or share it unfiltered.
+   * @param userIds The IDs of the users.
+   * @param authIndex The Index of the auth to use.
+   * @returns The raw response, or `null` if it was empty.
+   */
+  public getXChatPublicKeys(
+    userIds: string[],
+    authIndex: number,
+  ): Promise<XChatPublicKeysResponse | null> {
+    return getXChatPublicKeys(userIds, this.auth[authIndex]);
+  }
+
+  /**
    * Unlocks XChat for the authenticated account by recovering its private keys
    * with the XChat PIN. Required before {@link sendXChatDM}. The PIN is never
    * stored; the recovered keys stay in memory for this auth instance.
@@ -581,12 +597,13 @@ export class Scraper {
   }
 
   /**
-   * Sends an end-to-end encrypted XChat direct message in an existing
-   * conversation. On the first call for an auth instance, `params.pin` is used
+   * Sends an XChat direct message, starting a plaintext message request when
+   * the conversation has no encryption key and using end-to-end encryption
+   * otherwise. On the first call for an auth instance, `params.pin` is used
    * to unlock XChat (see {@link unlockXChat}); later calls don't need it.
    * @param params The conversation id, the message text, and optionally the XChat PIN.
    * @param authIndex The Index of the auth to use.
-   * @returns The send response, or `null` if the conversation context was unavailable.
+   * @returns The send response, or `null` if the response was empty or the sender's conversation key was unavailable.
    */
   public sendXChatDM(
     params: { conversationId: string; text: string; pin?: string },

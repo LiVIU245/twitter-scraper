@@ -50,9 +50,83 @@ export interface XChatMessageContext {
 export interface SendMessageVariables {
   conversation_id: string;
   message_id: string;
-  conversation_token: string;
+  conversation_token: string | null;
   encoded_message_create_event: string;
   encoded_message_event_signature: string;
+}
+
+interface XChatSigningContext {
+  conversationId: string;
+  senderId: string;
+  signingKeyVersion: string;
+  signingPrivateKey: CryptoKey;
+}
+
+async function buildMessageEventSignature(
+  context: XChatSigningContext,
+  messageId: string,
+  conversationKeyVersion: string,
+  contents: Uint8Array,
+): Promise<string> {
+  const signature = await signMessageCreateEvent(
+    {
+      messageId,
+      senderId: context.senderId,
+      conversationId: context.conversationId,
+      conversationKeyVersion,
+      encryptedContents: contents,
+    },
+    context.signingPrivateKey,
+  );
+
+  const signatureStruct: ThriftStruct = new Map([
+    [1, tString(b64encode(signature).replace(/=+$/, ''))],
+    [2, tString(context.signingKeyVersion)],
+    [3, tString('7')],
+    [
+      5,
+      tList(ThriftType.Struct, [
+        tStruct(
+          new Map([
+            [1, tString(context.senderId)],
+            [2, tString(context.signingKeyVersion)],
+          ]),
+        ),
+      ]),
+    ],
+  ]);
+  return b64encode(encodeStruct(signatureStruct));
+}
+
+/**
+ * Builds the plaintext event used to start a conversation and send a message
+ * request. X signs these with the literal string "null" as the key version.
+ */
+export async function buildPlaintextSendMessageVariables(
+  context: XChatSigningContext,
+  text: string,
+  messageId: string = randomUUID(),
+): Promise<SendMessageVariables> {
+  const contents = buildMessageContents(text);
+  const event: ThriftStruct = new Map([
+    [100, tBinary(contents)],
+    [102, tBool(true)],
+    [105, tBool(false)],
+    [106, tI32(1)],
+  ]);
+
+  return {
+    conversation_id: context.conversationId,
+    message_id: messageId,
+    conversation_token: null,
+    encoded_message_create_event: b64encode(encodeStruct(event)),
+    encoded_message_event_signature: await buildMessageEventSignature(
+      context,
+      messageId,
+      'null',
+      contents,
+    ),
+  };
 }
 
 /**
@@ -105,40 +179,16 @@ export async function buildSendMessageVariables(
   ]);
   const encodedEvent = encodeStruct(event);
 
-  const signature = await signMessageCreateEvent(
-    {
-      messageId,
-      senderId: context.senderId,
-      conversationId: context.conversationId,
-      conversationKeyVersion: context.conversationKeyVersion,
-      encryptedContents,
-    },
-    context.signingPrivateKey,
-  );
-
-  const signatureStruct: ThriftStruct = new Map([
-    [1, tString(b64encode(signature).replace(/=+$/, ''))],
-    [2, tString(context.signingKeyVersion)],
-    [3, tString('7')],
-    [
-      5,
-      tList(ThriftType.Struct, [
-        tStruct(
-          new Map([
-            [1, tString(context.senderId)],
-            [2, tString(context.signingKeyVersion)],
-          ]),
-        ),
-      ]),
-    ],
-  ]);
-  const encodedSignature = encodeStruct(signatureStruct);
-
   return {
     conversation_id: context.conversationId,
     message_id: messageId,
     conversation_token: context.conversationToken,
     encoded_message_create_event: b64encode(encodedEvent),
-    encoded_message_event_signature: b64encode(encodedSignature),
+    encoded_message_event_signature: await buildMessageEventSignature(
+      context,
+      messageId,
+      context.conversationKeyVersion,
+      encryptedContents,
+    ),
   };
 }

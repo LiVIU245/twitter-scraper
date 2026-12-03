@@ -14,6 +14,7 @@
 import { b64decode } from './crypto';
 import {
   decodeStruct,
+  getI32,
   getList,
   getString,
   getStruct,
@@ -116,4 +117,19 @@ export function getConversationContext(
   }
 
   return { conversationId, conversationToken, keyChange };
+}
+
+/**
+ * The failure code in a SendMessageCreate response event, or null if X stored
+ * the message. X answers a rejected send (bad signature, or a message request
+ * it refuses) with success and an event whose payload variant 5 holds the
+ * code, e.g. 13; a stored message has payload variant 1 instead.
+ */
+export function getSendFailureCode(encodedEvent: string): number | null {
+  const payload = getStruct(decodeMessageEvent(encodedEvent), 7);
+  const failure = payload && getStruct(payload, 5);
+  if (!failure) {
+    return null;
+  }
+  return getI32(failure, 1) ?? -1;
 }

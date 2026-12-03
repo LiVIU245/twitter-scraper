@@ -119,3 +119,6 @@ package-lock.json
 
 .env*.local
 *.har
+
+# Local SAuth for scripts/xchat.ts (credentials and cookies)
+scripts/*.local.json

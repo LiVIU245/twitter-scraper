@@ -30,6 +30,7 @@ export type {
   DmInboxTimelines,
   DmTimelineState,
 } from './direct-messages';
+export { XChatSendError } from './messages';
 export {
   ApiError,
   AuthenticationError,
