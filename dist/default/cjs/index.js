@@ -4410,6 +4410,7 @@ async function generateXChatToken(auth) {
   return token;
 }
 const xchatSessions = /* @__PURE__ */ new WeakMap();
+const XCHAT_NO_CURSOR = "9223372036854775807";
 async function getAuthUserId(auth) {
   const cookies = await auth.cookieJar().getCookies("https://x.com");
   const twid = cookies.find((cookie) => cookie.key === "twid");
@@ -4473,6 +4474,8 @@ async function sendXChatDM(params, auth) {
   }
   const pageRequest = apiRequestFactory.createGetConversationPageRequest();
   pageRequest.variables.conversation_id = params.conversationId;
+  pageRequest.variables.min_local_sequence_id = XCHAT_NO_CURSOR;
+  pageRequest.variables.min_conversation_key_version = XCHAT_NO_CURSOR;
   const pageRes = await requestApi(
     pageRequest.toRequestUrl(),
     auth,

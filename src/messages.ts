@@ -226,6 +226,8 @@ export interface XChatUnlockResult {
 
 const xchatSessions = new WeakMap<TwitterAuth, XChatRecoveredKeys>();
 
+const XCHAT_NO_CURSOR = '9223372036854775807';
+
 async function getAuthUserId(auth: TwitterAuth): Promise<string> {
   const cookies = await auth.cookieJar().getCookies('https://x.com');
   const twid = cookies.find((cookie) => cookie.key === 'twid');
@@ -324,6 +326,11 @@ export async function sendXChatDM(
 
   const pageRequest = apiRequestFactory.createGetConversationPageRequest();
   pageRequest.variables.conversation_id = params.conversationId;
+  // X no longer accepts null here. Both are "older than" cursors (the web
+  // client sends the oldest sequence id it already holds); Long.MAX_VALUE
+  // means nothing is held locally, so the newest page is returned.
+  pageRequest.variables.min_local_sequence_id = XCHAT_NO_CURSOR;
+  pageRequest.variables.min_conversation_key_version = XCHAT_NO_CURSOR;
 
   const pageRes = await requestApi<XChatConversationPageResponse>(
     pageRequest.toRequestUrl(),
