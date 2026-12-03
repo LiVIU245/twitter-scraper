@@ -1,0 +1,102 @@
+/**
+ * Parsing for XChat conversation events. Every event returned by
+ * GetConversationPageQuery / GetInitialXChatPageQuery is a base64-encoded
+ * Thrift struct. The fields relevant to sending messages are:
+ *
+ *   1: sequence id      2: message id (UUID)   3: sender id
+ *   4: conversation id  5: conversation token  6: created at (ms)
+ *   7: payload variant (1 = message create, 3 = conversation key change)
+ *
+ * Key-change payloads carry the conversation key version and the conversation
+ * key wrapped separately for each participant.
+ */
+
+import { b64decode } from './crypto';
+import {
+  decodeStruct,
+  getList,
+  getString,
+  getStruct,
+  ThriftStruct,
+  ThriftType,
+} from './thrift';
+
+export interface ConversationKeyChange {
+  /** The conversation key version, used as event field 101. */
+  version: string;
+  /** Wrapped (113-byte) conversation keys, keyed by participant user id. */
+  wrappedKeysByUser: Map<string, Uint8Array>;
+}
+
+export interface ConversationContext {
+  conversationId: string;
+  conversationToken: string;
+  keyChange: ConversationKeyChange;
+}
+
+export function decodeMessageEvent(encoded: string): ThriftStruct {
+  return decodeStruct(b64decode(encoded));
+}
+
+/** Extracts the key-change payload from an event, or null for other events. */
+export function getKeyChange(
+  event: ThriftStruct,
+): ConversationKeyChange | null {
+  const payload = getStruct(event, 7);
+  const keyChange = payload && getStruct(payload, 3);
+  if (!keyChange) {
+    return null;
+  }
+
+  const inner = getStruct(keyChange, 1) ?? keyChange;
+  const version = getString(inner, 1);
+  const participants = getList(inner, 2);
+  if (!version || !participants) {
+    return null;
+  }
+
+  const wrappedKeysByUser = new Map<string, Uint8Array>();
+  for (const participant of participants.elements) {
+    if (participant.type !== ThriftType.Struct) {
+      continue;
+    }
+    const userId = getString(participant.value, 1);
+    const wrapped = getString(participant.value, 2);
+    if (userId && wrapped) {
+      wrappedKeysByUser.set(userId, b64decode(wrapped));
+    }
+  }
+
+  return { version, wrappedKeysByUser };
+}
+
+/**
+ * Builds the conversation context needed to send a message from a page of
+ * encoded events: the conversation token, and the latest key change carrying
+ * the sender's wrapped conversation key.
+ */
+export function getConversationContext(
+  encodedEvents: string[],
+  senderId: string,
+): ConversationContext | null {
+  let conversationId: string | undefined;
+  let conversationToken: string | undefined;
+  let keyChange: ConversationKeyChange | null = null;
+
+  for (const encoded of encodedEvents) {
+    const event = decodeMessageEvent(encoded);
+    conversationId ??= getString(event, 4);
+    conversationToken ??= getString(event, 5);
+
+    const change = getKeyChange(event);
+    if (change && change.wrappedKeysByUser.has(senderId)) {
+      keyChange = change;
+    }
+  }
+
+  if (!conversationId || !conversationToken || !keyChange) {
+    return null;
+  }
+
+  return { conversationId, conversationToken, keyChange };
+}

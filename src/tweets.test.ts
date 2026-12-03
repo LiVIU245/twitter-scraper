@@ -349,7 +349,7 @@ import { QueryTweetsResponse } from './timeline-v1';
 test('scraper can get tweet repliers', async () => {
 
   const scraper = await getScraper();
-  const actual = await scraper.getTweetRepliers('1725916448722211125');
+  const actual = await scraper.getTweetRepliers('2128249851611582613');
   console.log(actual)
   expect(null).toEqual(null);
 });

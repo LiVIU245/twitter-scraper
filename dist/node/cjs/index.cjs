@@ -9,9 +9,12 @@ var typebox = require('@sinclair/typebox');
 var value = require('@sinclair/typebox/value');
 var OTPAuth = require('otpauth');
 var stringify = require('json-stable-stringify');
+var promises = require('node:fs/promises');
+var node_module = require('node:module');
+var node_crypto = require('node:crypto');
+var sodium = require('libsodium-wrappers');
 var initCycleTLS = require('cycletls');
 var tls = require('node:tls');
-var node_crypto = require('node:crypto');
 
 function _interopNamespaceDefault(e) {
   var n = Object.create(null);
@@ -949,7 +952,7 @@ async function getCrypto() {
   isoCrypto = crypto;
   return crypto;
 }
-async function sha256(message) {
+async function sha256$1(message) {
   const msgBuffer = new TextEncoder().encode(message);
   const crypto2 = await getCrypto();
   const hashBuffer = await crypto2.subtle.digest("SHA-256", msgBuffer);
@@ -964,7 +967,7 @@ class XPFFHeaderGenerator {
   }
   async deriveKey(guestId) {
     const combined = `${this.seed}${guestId}`;
-    const result = await sha256(combined);
+    const result = await sha256$1(combined);
     return result;
   }
   async generateHeader(plaintext, guestId) {
@@ -2260,7 +2263,12 @@ const endpoints = {
   Following: "https://api.x.com/graphql/T5wihsMTYHncY7BB4YxHSg/Following?variables=%7B%22userId%22%3A%221806359170830172162%22%2C%22count%22%3A20%2C%22includePromotedContent%22%3Afalse%2C%22withGrokTranslatedBio%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Afalse%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
   Retweeters: "https://x.com/i/api/graphql/YJorz0-mVr5zpBcRRMrrsA/Retweeters?variables=%7B%22tweetId%22%3A%221707237519085998222%22%2C%22count%22%3A40%2C%22cursor%22%3A%22HCawq4TSy63krTEAAA%3D%3D%22%2C%22includePromotedContent%22%3Atrue%7D&features=%7B%22responsive_web_graphql_exclude_directive_enabled%22%3Atrue%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_home_pinned_timelines_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22tweetypie_unmention_optimization_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Afalse%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_media_download_video_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
   Favoriters: "https://x.com/i/api/graphql/8uqZ3OKckjBWnOm-TMyCPA/Favoriters?variables=%7B%22tweetId%22%3A%221707237519085998222%22%2C%22count%22%3A40%2C%22cursor%22%3A%22HCaAgIDd1db2rTEAAA%3D%3D%22%2C%22includePromotedContent%22%3Atrue%7D&features=%7B%22responsive_web_graphql_exclude_directive_enabled%22%3Atrue%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_home_pinned_timelines_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22tweetypie_unmention_optimization_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Afalse%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_media_download_video_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D",
-  Message: "https://x.com/i/api/1.1/dm/new2.json?ext=mediaColor%2CaltText%2CmediaStats%2ChighlightedLabel%2ChasNftAvatar%2CvoiceInfo%2CbirdwatchPivot%2CsuperFollowMetadata%2CunmentionInfo%2CeditControl&include_ext_alt_text=true&include_ext_limited_action_results=true&include_reply_count=1&tweet_mode=extended&include_ext_views=true&include_groups=true&include_inbox_timelines=true&include_ext_media_color=true&supports_reactions=true"
+  Message: "https://x.com/i/api/1.1/dm/new2.json?ext=mediaColor%2CaltText%2CmediaStats%2ChighlightedLabel%2ChasNftAvatar%2CvoiceInfo%2CbirdwatchPivot%2CsuperFollowMetadata%2CunmentionInfo%2CeditControl&include_ext_alt_text=true&include_ext_limited_action_results=true&include_reply_count=1&tweet_mode=extended&include_ext_views=true&include_groups=true&include_inbox_timelines=true&include_ext_media_color=true&supports_reactions=true",
+  DmAvPermissions: "https://api.x.com/graphql/FCIYt1sea5g3OmMtg3YxFw/DmAvPermissionsQuery?variables=%7B%22recipient_ids%22%3A%5B%221711425617508405248%22%5D%7D",
+  GenerateXChatToken: "https://api.x.com/graphql/Qh3fZRjPPtPoHYR_2sCZsA/GenerateXChatTokenMutation",
+  GetPublicKeys: "https://api.x.com/graphql/C-YphxeIcPLOGtFNGhkuOw/GetPublicKeysQuery?variables=%7B%22ids%22%3A%5B%221721149954838650880%22%5D%2C%22include_juicebox_tokens%22%3Atrue%7D",
+  GetConversationPage: "https://api.x.com/graphql/GX9ZijkxG8AqRMQVD7hMnQ/GetConversationPageQuery?variables=%7B%22conversation_id%22%3A%221711425617508405248%3A1721149954838650880%22%2C%22min_local_sequence_id%22%3Anull%2C%22min_conversation_key_version%22%3Anull%2C%22query_settings%22%3A%7B%22conversation_event_limit%22%3A200%2C%22inbox_conversation_event_limit%22%3A5%2C%22inbox_conversation_limit%22%3A20%2C%22user_event_limit%22%3A500%7D%7D",
+  SendMessageCreate: "https://api.x.com/graphql/TWRPP7gnKwV_R8-tE-Dd3Q/SendMessageCreateMutation"
 };
 class ApiRequest {
   constructor(info) {
@@ -3705,13 +3713,611 @@ async function getFavoriters(id, auth) {
   return favoritersAll;
 }
 
+const subtle = globalThis.crypto.subtle;
+function b64encode(data) {
+  return Buffer.from(data).toString("base64");
+}
+function b64decode(data) {
+  return new Uint8Array(Buffer.from(data, "base64"));
+}
+function b64urlEncode(data) {
+  return Buffer.from(data).toString("base64url");
+}
+function sha256(data) {
+  return new Uint8Array(node_crypto.createHash("sha256").update(data).digest());
+}
+function concatBytes(...parts) {
+  const length = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+function int32be(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setInt32(0, value, false);
+  return out;
+}
+async function ready() {
+  await sodium.ready;
+}
+function publicKeyFromScalar(scalar) {
+  const ecdh = node_crypto.createECDH("prime256v1");
+  ecdh.setPrivateKey(Buffer.from(scalar));
+  return new Uint8Array(ecdh.getPublicKey());
+}
+async function importPrivateKey(scalar, publicSpki, kind) {
+  const publicKey = await subtle.importKey(
+    "spki",
+    publicSpki,
+    { name: kind, namedCurve: "P-256" },
+    true,
+    kind === "ECDH" ? [] : ["verify"]
+  );
+  const jwk = await subtle.exportKey("jwk", publicKey);
+  return subtle.importKey(
+    "jwk",
+    {
+      crv: "P-256",
+      ext: true,
+      kty: "EC",
+      d: b64urlEncode(scalar),
+      x: jwk.x,
+      y: jwk.y
+    },
+    { name: kind, namedCurve: "P-256" },
+    false,
+    kind === "ECDH" ? ["deriveBits"] : ["sign"]
+  );
+}
+function deriveWrapKeyAndIv(sharedSecret, ephemeralPublic) {
+  const digest = sha256(concatBytes(sharedSecret, int32be(1), ephemeralPublic));
+  return { key: digest.slice(0, 16), iv: digest.slice(16, 32) };
+}
+async function unwrapConversationKey(wrapped, ecdhPrivateKey) {
+  const ephemeralPublic = wrapped.slice(0, 65);
+  const ciphertext = wrapped.slice(65);
+  const peerKey = await subtle.importKey(
+    "raw",
+    ephemeralPublic,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+  const sharedSecret = new Uint8Array(
+    await subtle.deriveBits(
+      { name: "ECDH", public: peerKey },
+      ecdhPrivateKey,
+      256
+    )
+  );
+  const { key, iv } = deriveWrapKeyAndIv(sharedSecret, ephemeralPublic);
+  const aesKey = await subtle.importKey(
+    "raw",
+    key,
+    { name: "AES-GCM" },
+    false,
+    ["decrypt"]
+  );
+  const plaintext = await subtle.decrypt(
+    { name: "AES-GCM", iv },
+    aesKey,
+    ciphertext
+  );
+  return new Uint8Array(plaintext);
+}
+async function secretboxEncrypt(plaintext, conversationKey) {
+  await ready();
+  const nonce = node_crypto.randomBytes(24);
+  const box = sodium.crypto_secretbox_easy(plaintext, nonce, conversationKey);
+  return concatBytes(nonce, box);
+}
+function computeFrankingTag(contents, mediaHashes, frankingNonce, messageId, conversationId) {
+  const encoder = new TextEncoder();
+  const conversationIdBytes = encoder.encode(conversationId);
+  return sha256(
+    concatBytes(
+      encoder.encode("xchat-franking"),
+      sha256(contents),
+      int32be(mediaHashes.length),
+      ...mediaHashes,
+      frankingNonce,
+      encoder.encode(messageId),
+      int32be(conversationIdBytes.length),
+      conversationIdBytes
+    )
+  );
+}
+async function signMessageCreateEvent(input, signingPrivateKey) {
+  const signString = [
+    "MessageCreateEvent",
+    input.messageId,
+    input.senderId,
+    input.conversationId,
+    input.conversationKeyVersion,
+    b64encode(input.encryptedContents)
+  ].join(",");
+  const signature = await subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    signingPrivateKey,
+    new TextEncoder().encode(signString)
+  );
+  return new Uint8Array(signature);
+}
+
+let sdkPromise;
+function loadSdk() {
+  sdkPromise ?? (sdkPromise = (async () => {
+    const require$1 = node_module.createRequire(`${process.cwd()}/noop.js`);
+    const bindingsPath = require$1.resolve("juicebox-sdk/juicebox-sdk_bg.js");
+    const sdk = await import(bindingsPath);
+    const wasmPath = require$1.resolve("juicebox-sdk/juicebox-sdk_bg.wasm");
+    const bytes = await promises.readFile(wasmPath);
+    const { instance } = await WebAssembly.instantiate(bytes, {
+      "./juicebox-sdk_bg.js": sdk
+    });
+    sdk.__wbg_set_wasm(instance.exports);
+    return sdk;
+  })());
+  return sdkPromise;
+}
+function b64ToBytes(value) {
+  return new Uint8Array(Buffer.from(value, "base64"));
+}
+async function recoverXChatKeys(pin, response) {
+  const userResult = response.data?.user_results_by_rest_ids?.[0];
+  const keyEntries = userResult?.result?.get_public_keys?.public_keys_with_token_map;
+  if (!userResult || !keyEntries?.length) {
+    throw new Error("No XChat public keys found for this account.");
+  }
+  const entry = keyEntries.reduce(
+    (latest, next) => BigInt(next.public_key_with_metadata.version) > BigInt(latest.public_key_with_metadata.version) ? next : latest
+  );
+  const { public_key_with_metadata: metadata, token_map: tokenMap } = entry;
+  const keyVersion = metadata.version;
+  const ecdhSpki = b64ToBytes(metadata.public_key.public_key);
+  const signingSpkiB64 = metadata.public_key.signing_public_key;
+  if (!signingSpkiB64) {
+    throw new Error("Account has no XChat signing key registered.");
+  }
+  const signingSpki = b64ToBytes(signingSpkiB64);
+  const sdk = await loadSdk();
+  const configuration = new sdk.Configuration(
+    JSON.parse(tokenMap.key_store_token_map_json)
+  );
+  const tokensByRealm = new Map(
+    tokenMap.token_map.map((t) => [t.key, t.value.token])
+  );
+  const previousGlobal = globalThis.JuiceboxGetAuthToken;
+  globalThis.JuiceboxGetAuthToken = async (realmId) => {
+    const hex = Buffer.from(realmId).toString("hex");
+    const token = tokensByRealm.get(hex);
+    if (!token) {
+      throw new Error(`No Juicebox auth token for realm ${hex}`);
+    }
+    return token;
+  };
+  let secret;
+  try {
+    const client = new sdk.Client(configuration, []);
+    secret = await client.recover(
+      new TextEncoder().encode(pin),
+      new Uint8Array()
+    );
+  } finally {
+    if (previousGlobal === void 0) {
+      delete globalThis.JuiceboxGetAuthToken;
+    } else {
+      globalThis.JuiceboxGetAuthToken = previousGlobal;
+    }
+  }
+  if (secret.length !== 64) {
+    throw new Error(
+      `Unexpected XChat recovered secret length ${secret.length} (expected 64).`
+    );
+  }
+  const halves = [secret.slice(0, 32), secret.slice(32, 64)];
+  const ecdhPoint = ecdhSpki.slice(-65);
+  const signingPoint = signingSpki.slice(-65);
+  const ecdhScalar = halves.find(
+    (half) => Buffer.from(publicKeyFromScalar(half)).equals(ecdhPoint)
+  );
+  const signingScalar = halves.find(
+    (half) => Buffer.from(publicKeyFromScalar(half)).equals(signingPoint)
+  );
+  if (!ecdhScalar || !signingScalar) {
+    throw new Error("Recovered XChat secret does not match the public keys.");
+  }
+  return {
+    userId: userResult.rest_id,
+    keyVersion,
+    ecdhPrivateKey: await importPrivateKey(ecdhScalar, ecdhSpki, "ECDH"),
+    ecdsaPrivateKey: await importPrivateKey(
+      signingScalar,
+      signingSpki,
+      "ECDSA"
+    )
+  };
+}
+
+var ThriftType = /* @__PURE__ */ ((ThriftType2) => {
+  ThriftType2[ThriftType2["Stop"] = 0] = "Stop";
+  ThriftType2[ThriftType2["Bool"] = 2] = "Bool";
+  ThriftType2[ThriftType2["Byte"] = 3] = "Byte";
+  ThriftType2[ThriftType2["I16"] = 6] = "I16";
+  ThriftType2[ThriftType2["I32"] = 8] = "I32";
+  ThriftType2[ThriftType2["I64"] = 10] = "I64";
+  ThriftType2[ThriftType2["String"] = 11] = "String";
+  ThriftType2[ThriftType2["Struct"] = 12] = "Struct";
+  ThriftType2[ThriftType2["Map"] = 13] = "Map";
+  ThriftType2[ThriftType2["Set"] = 14] = "Set";
+  ThriftType2[ThriftType2["List"] = 15] = "List";
+  return ThriftType2;
+})(ThriftType || {});
+class ThriftError extends Error {
+}
+class Reader {
+  constructor(buf) {
+    this.buf = buf;
+    this.offset = 0;
+  }
+  get position() {
+    return this.offset;
+  }
+  byte() {
+    if (this.offset >= this.buf.length) {
+      throw new ThriftError("Unexpected end of Thrift data");
+    }
+    return this.buf[this.offset++];
+  }
+  bytes(length) {
+    if (this.offset + length > this.buf.length) {
+      throw new ThriftError("Unexpected end of Thrift data");
+    }
+    const out = this.buf.subarray(this.offset, this.offset + length);
+    this.offset += length;
+    return out;
+  }
+  i16() {
+    const b = this.bytes(2);
+    return b[0] << 8 | b[1];
+  }
+  i32() {
+    const b = this.bytes(4);
+    return (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) >>> 0 | 0;
+  }
+  i64() {
+    const b = this.bytes(8);
+    let v = 0n;
+    for (const byte of b) {
+      v = v << 8n | BigInt(byte);
+    }
+    return BigInt.asIntN(64, v);
+  }
+  value(type) {
+    switch (type) {
+      case 2 /* Bool */:
+        return { type, value: this.byte() !== 0 };
+      case 3 /* Byte */:
+        return { type, value: this.byte() };
+      case 6 /* I16 */:
+        return { type, value: this.i16() };
+      case 8 /* I32 */:
+        return { type, value: this.i32() };
+      case 10 /* I64 */:
+        return { type, value: this.i64() };
+      case 11 /* String */:
+        return { type, value: this.bytes(this.i32()) };
+      case 12 /* Struct */:
+        return { type, value: this.struct() };
+      case 15 /* List */:
+      case 14 /* Set */: {
+        const elementType = this.byte();
+        const count = this.i32();
+        const elements = [];
+        for (let i = 0; i < count; i++) {
+          elements.push(this.value(elementType));
+        }
+        return { type, value: { elementType, elements } };
+      }
+      case 13 /* Map */: {
+        const keyType = this.byte();
+        const valueType = this.byte();
+        const count = this.i32();
+        const entries = [];
+        for (let i = 0; i < count; i++) {
+          entries.push([this.value(keyType), this.value(valueType)]);
+        }
+        return { type, value: { keyType, valueType, entries } };
+      }
+      default:
+        throw new ThriftError(`Unsupported Thrift type ${type}`);
+    }
+  }
+  struct() {
+    const out = /* @__PURE__ */ new Map();
+    for (; ; ) {
+      const type = this.byte();
+      if (type === 0 /* Stop */) {
+        return out;
+      }
+      const id = this.i16();
+      out.set(id, this.value(type));
+    }
+  }
+}
+function decodeStruct(buf) {
+  return new Reader(buf).struct();
+}
+class Writer {
+  constructor() {
+    this.chunks = [];
+  }
+  push(...values) {
+    this.chunks.push(new Uint8Array(values));
+  }
+  byte(v) {
+    this.push(v & 255);
+  }
+  bytes(v) {
+    this.chunks.push(v);
+  }
+  i16(v) {
+    this.push(v >> 8 & 255, v & 255);
+  }
+  i32(v) {
+    this.push(v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255);
+  }
+  i64(v) {
+    const u = BigInt.asUintN(64, v);
+    for (let shift = 56n; shift >= 0n; shift -= 8n) {
+      this.push(Number(u >> shift & 0xffn));
+    }
+  }
+  value(v) {
+    switch (v.type) {
+      case 2 /* Bool */:
+        this.byte(v.value ? 1 : 0);
+        return;
+      case 3 /* Byte */:
+        this.byte(v.value);
+        return;
+      case 6 /* I16 */:
+        this.i16(v.value);
+        return;
+      case 8 /* I32 */:
+        this.i32(v.value);
+        return;
+      case 10 /* I64 */:
+        this.i64(v.value);
+        return;
+      case 11 /* String */:
+        this.i32(v.value.length);
+        this.bytes(v.value);
+        return;
+      case 12 /* Struct */:
+        this.struct(v.value);
+        return;
+      case 15 /* List */:
+      case 14 /* Set */:
+        this.byte(v.value.elementType);
+        this.i32(v.value.elements.length);
+        for (const element of v.value.elements) {
+          this.value(element);
+        }
+        return;
+      case 13 /* Map */:
+        this.byte(v.value.keyType);
+        this.byte(v.value.valueType);
+        this.i32(v.value.entries.length);
+        for (const [key, val] of v.value.entries) {
+          this.value(key);
+          this.value(val);
+        }
+        return;
+    }
+  }
+  struct(s) {
+    for (const [id, v] of s) {
+      this.byte(v.type);
+      this.i16(id);
+      this.value(v);
+    }
+    this.byte(0 /* Stop */);
+  }
+  concat() {
+    const length = this.chunks.reduce((n, c) => n + c.length, 0);
+    const out = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      out.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return out;
+  }
+}
+function encodeStruct(s) {
+  const writer = new Writer();
+  writer.struct(s);
+  return writer.concat();
+}
+function tBool(value) {
+  return { type: 2 /* Bool */, value };
+}
+function tI32(value) {
+  return { type: 8 /* I32 */, value };
+}
+function tBinary(value) {
+  return { type: 11 /* String */, value };
+}
+function tString(value) {
+  return { type: 11 /* String */, value: new TextEncoder().encode(value) };
+}
+function tStruct(value) {
+  return { type: 12 /* Struct */, value };
+}
+function tList(elementType, elements = []) {
+  return { type: 15 /* List */, value: { elementType, elements } };
+}
+function getString(s, id) {
+  const f = s.get(id);
+  if (f?.type === 11 /* String */) {
+    return new TextDecoder().decode(f.value);
+  }
+  return void 0;
+}
+function getStruct(s, id) {
+  const f = s.get(id);
+  return f?.type === 12 /* Struct */ ? f.value : void 0;
+}
+function getList(s, id) {
+  const f = s.get(id);
+  return f?.type === 15 /* List */ || f?.type === 14 /* Set */ ? f.value : void 0;
+}
+
+function decodeMessageEvent(encoded) {
+  return decodeStruct(b64decode(encoded));
+}
+function getKeyChange(event) {
+  const payload = getStruct(event, 7);
+  const keyChange = payload && getStruct(payload, 3);
+  if (!keyChange) {
+    return null;
+  }
+  const inner = getStruct(keyChange, 1) ?? keyChange;
+  const version = getString(inner, 1);
+  const participants = getList(inner, 2);
+  if (!version || !participants) {
+    return null;
+  }
+  const wrappedKeysByUser = /* @__PURE__ */ new Map();
+  for (const participant of participants.elements) {
+    if (participant.type !== ThriftType.Struct) {
+      continue;
+    }
+    const userId = getString(participant.value, 1);
+    const wrapped = getString(participant.value, 2);
+    if (userId && wrapped) {
+      wrappedKeysByUser.set(userId, b64decode(wrapped));
+    }
+  }
+  return { version, wrappedKeysByUser };
+}
+function getConversationContext(encodedEvents, senderId) {
+  let conversationId;
+  let conversationToken;
+  let keyChange = null;
+  for (const encoded of encodedEvents) {
+    const event = decodeMessageEvent(encoded);
+    conversationId ?? (conversationId = getString(event, 4));
+    conversationToken ?? (conversationToken = getString(event, 5));
+    const change = getKeyChange(event);
+    if (change && change.wrappedKeysByUser.has(senderId)) {
+      keyChange = change;
+    }
+  }
+  if (!conversationId || !conversationToken || !keyChange) {
+    return null;
+  }
+  return { conversationId, conversationToken, keyChange };
+}
+
+function buildMessageContents(text) {
+  const textMessage = /* @__PURE__ */ new Map([
+    [1, tString(text)],
+    [2, tList(ThriftType.Struct)],
+    [3, tList(ThriftType.Struct)],
+    [7, tI32(1)]
+  ]);
+  const contents = /* @__PURE__ */ new Map([
+    [1, tStruct(/* @__PURE__ */ new Map([[1, tStruct(textMessage)]]))]
+  ]);
+  return encodeStruct(contents);
+}
+async function buildSendMessageVariables(context, text, messageId = node_crypto.randomUUID()) {
+  const contents = buildMessageContents(text);
+  const encryptedContents = await secretboxEncrypt(
+    contents,
+    context.conversationKey
+  );
+  const frankingNonce = new Uint8Array(node_crypto.randomBytes(32));
+  const frankingTag = computeFrankingTag(
+    contents,
+    [],
+    frankingNonce,
+    messageId,
+    context.conversationId
+  );
+  const encryptedFrankingNonce = await secretboxEncrypt(
+    frankingNonce,
+    context.conversationKey
+  );
+  const event = /* @__PURE__ */ new Map([
+    [100, tBinary(encryptedContents)],
+    [101, tString(context.conversationKeyVersion)],
+    [102, tBool(true)],
+    [105, tBool(false)],
+    [106, tI32(1)],
+    [
+      108,
+      tStruct(
+        /* @__PURE__ */ new Map([
+          [1, tBinary(frankingTag)],
+          [2, tBinary(encryptedFrankingNonce)]
+        ])
+      )
+    ]
+  ]);
+  const encodedEvent = encodeStruct(event);
+  const signature = await signMessageCreateEvent(
+    {
+      messageId,
+      senderId: context.senderId,
+      conversationId: context.conversationId,
+      conversationKeyVersion: context.conversationKeyVersion,
+      encryptedContents
+    },
+    context.signingPrivateKey
+  );
+  const signatureStruct = /* @__PURE__ */ new Map([
+    [1, tString(b64encode(signature).replace(/=+$/, ""))],
+    [2, tString(context.signingKeyVersion)],
+    [3, tString("7")],
+    [
+      5,
+      tList(ThriftType.Struct, [
+        tStruct(
+          /* @__PURE__ */ new Map([
+            [1, tString(context.senderId)],
+            [2, tString(context.signingKeyVersion)]
+          ])
+        )
+      ])
+    ]
+  ]);
+  const encodedSignature = encodeStruct(signatureStruct);
+  return {
+    conversation_id: context.conversationId,
+    message_id: messageId,
+    conversation_token: context.conversationToken,
+    encoded_message_create_event: b64encode(encodedEvent),
+    encoded_message_event_signature: b64encode(encodedSignature)
+  };
+}
+
 function generateUUID() {
   let dt = (/* @__PURE__ */ new Date()).getTime();
-  const uuid = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) {
-    const r = (dt + Math.random() * 16) % 16 | 0;
-    dt = Math.floor(dt / 16);
-    return (c === "x" ? r : r & 3 | 8).toString(16);
-  });
+  const uuid = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(
+    /[xy]/g,
+    function(c) {
+      const r = (dt + Math.random() * 16) % 16 | 0;
+      dt = Math.floor(dt / 16);
+      return (c === "x" ? r : r & 3 | 8).toString(16);
+    }
+  );
   return uuid;
 }
 async function sendDM(params, auth) {
@@ -3720,7 +4326,7 @@ async function sendDM(params, auth) {
   }
   const messageRequest = apiRequestFactory.createMessageRequest();
   const uuid = generateUUID();
-  let body = {
+  const body = {
     cards_platform: "Web-12",
     dm_users: false,
     include_cards: 1,
@@ -3745,6 +4351,176 @@ async function sendDM(params, auth) {
     return null;
   }
   return res;
+}
+async function getDmPermissions(recipientIds, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for DM permissions check.");
+  }
+  const permissionsRequest = apiRequestFactory.createDmAvPermissionsRequest();
+  permissionsRequest.variables.recipient_ids = recipientIds;
+  const res = await requestApi(
+    permissionsRequest.toRequestUrl(),
+    auth,
+    "GET",
+    new Platform(),
+    new headersPolyfill.Headers(),
+    bearerToken2
+  );
+  if (!res.success) {
+    throw res.err;
+  }
+  const results = res.value?.data?.get_av_permissions?.result;
+  if (!results) {
+    return null;
+  }
+  return results.map((result) => ({
+    userId: result.user_id_results.rest_id,
+    canDm: result.can_dm,
+    canCall: result.can_x_call,
+    canCallP2p: result.can_x_call_p2p,
+    errorCode: result.error_code
+  }));
+}
+async function generateXChatToken(auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat token generation.");
+  }
+  const tokenRequest = apiRequestFactory.createGenerateXChatTokenRequest();
+  const body = {
+    variables: "{}"
+  };
+  const res = await requestApi(
+    tokenRequest.toRequestUrl(),
+    auth,
+    "POST",
+    new Platform(),
+    new headersPolyfill.Headers(),
+    bearerToken2,
+    body
+  );
+  if (!res.success) {
+    throw res.err;
+  }
+  const token = res.value?.data?.user_get_x_chat_auth_token?.token;
+  if (!token) {
+    return null;
+  }
+  return token;
+}
+const xchatSessions = /* @__PURE__ */ new WeakMap();
+async function getAuthUserId(auth) {
+  const cookies = await auth.cookieJar().getCookies("https://x.com");
+  const twid = cookies.find((cookie) => cookie.key === "twid");
+  const match = twid && decodeURIComponent(twid.value).match(/u=(\d+)/);
+  if (!match) {
+    throw new Error(
+      "Could not determine the authenticated user id (twid cookie)."
+    );
+  }
+  return match[1];
+}
+async function getXChatPublicKeys(userIds, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat public keys.");
+  }
+  const keysRequest = apiRequestFactory.createGetPublicKeysRequest();
+  keysRequest.variables.ids = userIds;
+  keysRequest.variables.include_juicebox_tokens = true;
+  const res = await requestApi(
+    keysRequest.toRequestUrl(),
+    auth,
+    "GET",
+    new Platform(),
+    new headersPolyfill.Headers(),
+    bearerToken2
+  );
+  if (!res.success) {
+    throw res.err;
+  }
+  return res.value ?? null;
+}
+async function unlockXChat(pin, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat unlock.");
+  }
+  const userId = await getAuthUserId(auth);
+  const publicKeys = await getXChatPublicKeys([userId], auth);
+  if (!publicKeys) {
+    throw new Error("Failed to fetch XChat public keys.");
+  }
+  const keys = await recoverXChatKeys(pin, publicKeys);
+  xchatSessions.set(auth, keys);
+  return { userId: keys.userId, keyVersion: keys.keyVersion };
+}
+async function sendXChatDM(params, auth) {
+  if (!auth.isLoggedIn()) {
+    throw new Error("Scraper is not logged-in for XChat send.");
+  }
+  let session = xchatSessions.get(auth);
+  if (!session) {
+    if (!params.pin) {
+      throw new Error(
+        "XChat is locked. Pass your XChat PIN as params.pin to unlock it."
+      );
+    }
+    await unlockXChat(params.pin, auth);
+    session = xchatSessions.get(auth);
+  }
+  if (!session) {
+    throw new Error("XChat unlock failed.");
+  }
+  const pageRequest = apiRequestFactory.createGetConversationPageRequest();
+  pageRequest.variables.conversation_id = params.conversationId;
+  const pageRes = await requestApi(
+    pageRequest.toRequestUrl(),
+    auth,
+    "GET",
+    new Platform(),
+    new headersPolyfill.Headers(),
+    bearerToken2
+  );
+  if (!pageRes.success) {
+    throw pageRes.err;
+  }
+  const events = pageRes.value?.data?.get_conversation_page?.encoded_message_events;
+  const context = events && getConversationContext(events, session.userId);
+  if (!context) {
+    return null;
+  }
+  const wrapped = context.keyChange.wrappedKeysByUser.get(session.userId);
+  if (!wrapped) {
+    return null;
+  }
+  const conversationKey = await unwrapConversationKey(
+    wrapped,
+    session.ecdhPrivateKey
+  );
+  const variables = await buildSendMessageVariables(
+    {
+      conversationId: context.conversationId,
+      conversationToken: context.conversationToken,
+      conversationKey,
+      conversationKeyVersion: context.keyChange.version,
+      senderId: session.userId,
+      signingKeyVersion: session.keyVersion,
+      signingPrivateKey: session.ecdsaPrivateKey
+    },
+    params.text
+  );
+  const sendRequest = apiRequestFactory.createSendMessageCreateRequest();
+  const sendRes = await requestApi(
+    sendRequest.toRequestUrl(),
+    auth,
+    "POST",
+    new Platform(),
+    new headersPolyfill.Headers(),
+    bearerToken2,
+    { variables: JSON.stringify(variables) }
+  );
+  if (!sendRes.success) {
+    throw sendRes.err;
+  }
+  return sendRes.value ? sendRes : null;
 }
 
 async function* getDmConversationMessagesGenerator(conversationId, maxMessages, initialCursor, fetchFunc) {
@@ -4033,7 +4809,7 @@ class Scraper {
     this.auth.push(new TwitterGuestAuth(this.token, this.getAuthOptions()));
   }
   getAuth() {
-    let auth = this.auth[this.pointer];
+    const auth = this.auth[this.pointer];
     this.pointer = (this.pointer + 1) % this.auth.length;
     return auth;
   }
@@ -4086,7 +4862,13 @@ class Scraper {
    * @returns A page of results, containing a cursor that can be used in further requests.
    */
   fetchSearchTweets(query, maxTweets, searchMode, cursor) {
-    return fetchSearchTweets(query, maxTweets, searchMode, this.getAuth(), cursor);
+    return fetchSearchTweets(
+      query,
+      maxTweets,
+      searchMode,
+      this.getAuth(),
+      cursor
+    );
   }
   /**
    * Fetches profiles from Twitter.
@@ -4295,6 +5077,45 @@ class Scraper {
    */
   sendDM(params, authIndex) {
     return sendDM(params, this.auth[authIndex]);
+  }
+  /**
+   * Checks whether the given users can receive DMs from the authenticated account.
+   * @param recipientIds The IDs of the users to check.
+   * @param authIndex The Index of the auth to use.
+   * @returns One {@link DmPermission} per user, or `null` if the response was empty.
+   */
+  getDmPermissions(recipientIds, authIndex) {
+    return getDmPermissions(recipientIds, this.auth[authIndex]);
+  }
+  /**
+   * Generates an XChat auth token for the authenticated account.
+   * @param authIndex The Index of the auth to use.
+   * @returns The token (a JWT), or `null` if the response was empty.
+   */
+  generateXChatToken(authIndex) {
+    return generateXChatToken(this.auth[authIndex]);
+  }
+  /**
+   * Unlocks XChat for the authenticated account by recovering its private keys
+   * with the XChat PIN. Required before {@link sendXChatDM}. The PIN is never
+   * stored; the recovered keys stay in memory for this auth instance.
+   * @param pin The account's XChat PIN.
+   * @param authIndex The Index of the auth to use.
+   * @returns The authenticated user id and XChat key version.
+   */
+  unlockXChat(pin, authIndex) {
+    return unlockXChat(pin, this.auth[authIndex]);
+  }
+  /**
+   * Sends an end-to-end encrypted XChat direct message in an existing
+   * conversation. On the first call for an auth instance, `params.pin` is used
+   * to unlock XChat (see {@link unlockXChat}); later calls don't need it.
+   * @param params The conversation id, the message text, and optionally the XChat PIN.
+   * @param authIndex The Index of the auth to use.
+   * @returns The send response, or `null` if the conversation context was unavailable.
+   */
+  sendXChatDM(params, authIndex) {
+    return sendXChatDM(params, this.auth[authIndex]);
   }
   /**
    * Retrieves the direct message inbox for the authenticated user.

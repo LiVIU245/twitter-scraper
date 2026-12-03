@@ -22,7 +22,11 @@ import {
   getFollowing,
   getFollowers,
 } from './relationships';
-import {QueryProfilesResponse, QueryRetweetsResponse, QueryTweetsResponse} from './timeline-v1';
+import {
+  QueryProfilesResponse,
+  QueryRetweetsResponse,
+  QueryTweetsResponse,
+} from './timeline-v1';
 import { getTrends } from './trends';
 import {
   Tweet,
@@ -35,8 +39,8 @@ import {
   getTweetsByUserId,
   TweetQuery,
   getTweet,
-    getTweetReplies,
-    Replier,
+  getTweetReplies,
+  Replier,
   fetchListTweets,
   getTweetsAndRepliesByUserId,
   getTweetsAndReplies,
@@ -45,7 +49,16 @@ import {
 import fetch from 'cross-fetch';
 import { getRetweets, Retweet } from './retweets';
 import { getFavoriters } from './favoriters';
-import { sendDM } from './messages';
+import {
+  sendDM,
+  getDmPermissions,
+  DmPermission,
+  generateXChatToken,
+  unlockXChat,
+  sendXChatDM,
+  XChatUnlockResult,
+  XChatSendMessageResponse,
+} from './messages';
 import debug from 'debug';
 import { RateLimitStrategy } from './rate-limit';
 import {
@@ -116,7 +129,7 @@ export interface ScraperOptions {
 export class Scraper {
   private auth: TwitterAuth[] = [];
   private authTrends!: TwitterAuth;
-  private pointer: number = 0;
+  private pointer = 0;
   private token: string;
   private readonly subtaskHandlers: Map<string, FlowSubtaskHandler> = new Map();
 
@@ -143,12 +156,12 @@ export class Scraper {
     this.subtaskHandlers.set(subtaskId, subtaskHandler);
 
     for (const auth of this.auth) {
-        if (auth instanceof TwitterUserAuth) {
-            auth.registerSubtaskHandler(subtaskId, subtaskHandler);
-        }
+      if (auth instanceof TwitterUserAuth) {
+        auth.registerSubtaskHandler(subtaskId, subtaskHandler);
+      }
     }
 
-      if (this.authTrends instanceof TwitterUserAuth) {
+    if (this.authTrends instanceof TwitterUserAuth) {
       this.authTrends.registerSubtaskHandler(subtaskId, subtaskHandler);
     }
   }
@@ -173,7 +186,7 @@ export class Scraper {
   }
 
   private getAuth(): TwitterAuth | any {
-    let auth = this.auth[this.pointer];
+    const auth = this.auth[this.pointer];
 
     this.pointer = (this.pointer + 1) % this.auth.length;
     return auth;
@@ -185,7 +198,10 @@ export class Scraper {
    * @param authIndex Index of the auth.
    * @returns The requested {@link Profile}.
    */
-  public async getProfile(username: string,authIndex: number): Promise<Profile> {
+  public async getProfile(
+    username: string,
+    authIndex: number,
+  ): Promise<Profile> {
     const res = await getProfile(username, this.auth[authIndex]);
     return this.handleResponse(res);
   }
@@ -244,7 +260,13 @@ export class Scraper {
     searchMode: SearchMode,
     cursor?: string,
   ): Promise<QueryTweetsResponse> {
-    return fetchSearchTweets(query, maxTweets, searchMode, this.getAuth(), cursor);
+    return fetchSearchTweets(
+      query,
+      maxTweets,
+      searchMode,
+      this.getAuth(),
+      cursor,
+    );
   }
 
   /**
@@ -481,7 +503,7 @@ export class Scraper {
    * @returns The {@link Tweet} object, or `null` if it couldn't be fetched.
    */
   public getTweet(id: string): Promise<Tweet | null> {
-      return getTweet(id, this.getAuth());
+    return getTweet(id, this.getAuth());
   }
   /**
    * Fetches a single tweet.
@@ -498,7 +520,7 @@ export class Scraper {
    * @returns The {@link Tweet} object, or `null` if it couldn't be fetched.
    */
   public getRetweets(id: string): Promise<Retweet[] | null> {
-      return getRetweets(id, this.getAuth());
+    return getRetweets(id, this.getAuth());
   }
   /**
    * Fetches a list of a tweet's retweet.
@@ -506,7 +528,7 @@ export class Scraper {
    * @returns The {@link Tweet} object, or `null` if it couldn't be fetched.
    */
   public getFavoriters(id: string): Promise<Retweet[] | null> {
-      return getFavoriters(id, this.getAuth());
+    return getFavoriters(id, this.getAuth());
   }
   /**
    * Fetches a list of a tweet's retweet.
@@ -514,8 +536,63 @@ export class Scraper {
    * @param authIndex The Index of the auth to use.
    * @returns The {@link Tweet} object, or `null` if it couldn't be fetched.
    */
-  public sendDM(params: object,authIndex: number): Promise<RequestApiResult<any> | null> {
-      return sendDM(params, this.auth[authIndex]);
+  public sendDM(
+    params: object,
+    authIndex: number,
+  ): Promise<RequestApiResult<any> | null> {
+    return sendDM(params, this.auth[authIndex]);
+  }
+
+  /**
+   * Checks whether the given users can receive DMs from the authenticated account.
+   * @param recipientIds The IDs of the users to check.
+   * @param authIndex The Index of the auth to use.
+   * @returns One {@link DmPermission} per user, or `null` if the response was empty.
+   */
+  public getDmPermissions(
+    recipientIds: string[],
+    authIndex: number,
+  ): Promise<DmPermission[] | null> {
+    return getDmPermissions(recipientIds, this.auth[authIndex]);
+  }
+
+  /**
+   * Generates an XChat auth token for the authenticated account.
+   * @param authIndex The Index of the auth to use.
+   * @returns The token (a JWT), or `null` if the response was empty.
+   */
+  public generateXChatToken(authIndex: number): Promise<string | null> {
+    return generateXChatToken(this.auth[authIndex]);
+  }
+
+  /**
+   * Unlocks XChat for the authenticated account by recovering its private keys
+   * with the XChat PIN. Required before {@link sendXChatDM}. The PIN is never
+   * stored; the recovered keys stay in memory for this auth instance.
+   * @param pin The account's XChat PIN.
+   * @param authIndex The Index of the auth to use.
+   * @returns The authenticated user id and XChat key version.
+   */
+  public unlockXChat(
+    pin: string,
+    authIndex: number,
+  ): Promise<XChatUnlockResult> {
+    return unlockXChat(pin, this.auth[authIndex]);
+  }
+
+  /**
+   * Sends an end-to-end encrypted XChat direct message in an existing
+   * conversation. On the first call for an auth instance, `params.pin` is used
+   * to unlock XChat (see {@link unlockXChat}); later calls don't need it.
+   * @param params The conversation id, the message text, and optionally the XChat PIN.
+   * @param authIndex The Index of the auth to use.
+   * @returns The send response, or `null` if the conversation context was unavailable.
+   */
+  public sendXChatDM(
+    params: { conversationId: string; text: string; pin?: string },
+    authIndex: number,
+  ): Promise<RequestApiResult<XChatSendMessageResponse> | null> {
+    return sendXChatDM(params, this.auth[authIndex]);
   }
 
   /**
@@ -584,9 +661,7 @@ export class Scraper {
    * @returns `true` if the scraper is logged in with a real user account; otherwise `false`.
    */
   public async isLoggedIn(): Promise<boolean> {
-    return (
-      (await this.getAuth().isLoggedIn())
-    );
+    return await this.getAuth().isLoggedIn();
   }
 
   /**

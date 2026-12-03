@@ -32,6 +32,16 @@ const endpoints = {
     'https://x.com/i/api/graphql/8uqZ3OKckjBWnOm-TMyCPA/Favoriters?variables=%7B%22tweetId%22%3A%221707237519085998222%22%2C%22count%22%3A40%2C%22cursor%22%3A%22HCaAgIDd1db2rTEAAA%3D%3D%22%2C%22includePromotedContent%22%3Atrue%7D&features=%7B%22responsive_web_graphql_exclude_directive_enabled%22%3Atrue%2C%22verified_phone_label_enabled%22%3Afalse%2C%22responsive_web_home_pinned_timelines_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22responsive_web_graphql_skip_user_profile_image_extensions_enabled%22%3Afalse%2C%22tweetypie_unmention_optimization_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Afalse%2C%22tweet_awards_web_tipping_enabled%22%3Afalse%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Atrue%2C%22responsive_web_media_download_video_enabled%22%3Afalse%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D',
   Message:
     'https://x.com/i/api/1.1/dm/new2.json?ext=mediaColor%2CaltText%2CmediaStats%2ChighlightedLabel%2ChasNftAvatar%2CvoiceInfo%2CbirdwatchPivot%2CsuperFollowMetadata%2CunmentionInfo%2CeditControl&include_ext_alt_text=true&include_ext_limited_action_results=true&include_reply_count=1&tweet_mode=extended&include_ext_views=true&include_groups=true&include_inbox_timelines=true&include_ext_media_color=true&supports_reactions=true',
+  DmAvPermissions:
+    'https://api.x.com/graphql/FCIYt1sea5g3OmMtg3YxFw/DmAvPermissionsQuery?variables=%7B%22recipient_ids%22%3A%5B%221711425617508405248%22%5D%7D',
+  GenerateXChatToken:
+    'https://api.x.com/graphql/Qh3fZRjPPtPoHYR_2sCZsA/GenerateXChatTokenMutation',
+  GetPublicKeys:
+    'https://api.x.com/graphql/C-YphxeIcPLOGtFNGhkuOw/GetPublicKeysQuery?variables=%7B%22ids%22%3A%5B%221721149954838650880%22%5D%2C%22include_juicebox_tokens%22%3Atrue%7D',
+  GetConversationPage:
+    'https://api.x.com/graphql/GX9ZijkxG8AqRMQVD7hMnQ/GetConversationPageQuery?variables=%7B%22conversation_id%22%3A%221711425617508405248%3A1721149954838650880%22%2C%22min_local_sequence_id%22%3Anull%2C%22min_conversation_key_version%22%3Anull%2C%22query_settings%22%3A%7B%22conversation_event_limit%22%3A200%2C%22inbox_conversation_event_limit%22%3A5%2C%22inbox_conversation_limit%22%3A20%2C%22user_event_limit%22%3A500%7D%7D',
+  SendMessageCreate:
+    'https://api.x.com/graphql/TWRPP7gnKwV_R8-tE-Dd3Q/SendMessageCreateMutation',
 } as const;
 
 export interface EndpointFieldInfo {

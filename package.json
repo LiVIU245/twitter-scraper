@@ -53,6 +53,8 @@
     "debug": "^4.4.1",
     "headers-polyfill": "^3.1.2",
     "json-stable-stringify": "^1.0.2",
+    "juicebox-sdk": "^0.3.7",
+    "libsodium-wrappers": "^0.8.4",
     "linkedom": "^0.18.12",
     "otpauth": "^9.2.2",
     "set-cookie-parser": "^2.6.0",
