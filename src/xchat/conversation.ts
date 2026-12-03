@@ -70,31 +70,48 @@ export function getKeyChange(
   return { version, wrappedKeysByUser };
 }
 
+/** Compares two numeric version strings (they exceed Number precision). */
+function isNewerVersion(candidate: string, current: string): boolean {
+  if (candidate.length !== current.length) {
+    return candidate.length > current.length;
+  }
+  return candidate > current;
+}
+
 /**
  * Builds the conversation context needed to send a message from a page of
  * encoded events: the conversation token, and the latest key change carrying
- * the sender's wrapped conversation key.
+ * the sender's wrapped conversation key. The page can also hold events from
+ * other inbox conversations, so only events of `conversationId` are used.
  */
 export function getConversationContext(
   encodedEvents: string[],
+  conversationId: string,
   senderId: string,
 ): ConversationContext | null {
-  let conversationId: string | undefined;
   let conversationToken: string | undefined;
   let keyChange: ConversationKeyChange | null = null;
 
   for (const encoded of encodedEvents) {
     const event = decodeMessageEvent(encoded);
-    conversationId ??= getString(event, 4);
+    if (getString(event, 4) !== conversationId) {
+      continue;
+    }
     conversationToken ??= getString(event, 5);
 
+    // Pages are not in a fixed order: keep the newest key version, which is
+    // the one the web client encrypts new messages with.
     const change = getKeyChange(event);
-    if (change && change.wrappedKeysByUser.has(senderId)) {
-      keyChange = change;
+    if (!change || !change.wrappedKeysByUser.has(senderId)) {
+      continue;
     }
+    if (keyChange && !isNewerVersion(change.version, keyChange.version)) {
+      continue;
+    }
+    keyChange = change;
   }
 
-  if (!conversationId || !conversationToken || !keyChange) {
+  if (!conversationToken || !keyChange) {
     return null;
   }
 

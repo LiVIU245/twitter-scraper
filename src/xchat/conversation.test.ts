@@ -49,7 +49,7 @@ test('extracts conversation context from a key-change event', () => {
     ]),
   );
 
-  const context = getConversationContext([encoded], '111');
+  const context = getConversationContext([encoded], '111:222', '111');
   expect(context).not.toBeNull();
   expect(context?.conversationId).toBe('111:222');
   expect(context?.conversationToken).toBe('test-token');
@@ -65,5 +65,40 @@ test('returns null when the sender has no wrapped key', () => {
     '1234567890',
     new Map([['222', new Uint8Array(randomBytes(113))]]),
   );
-  expect(getConversationContext([encoded], '111')).toBeNull();
+  expect(getConversationContext([encoded], '111:222', '111')).toBeNull();
+});
+
+test('ignores events from other conversations on the page', () => {
+  const other = keyChangeEvent(
+    '111:333',
+    'other-token',
+    '1',
+    new Map([['111', new Uint8Array(randomBytes(113))]]),
+  );
+  const wrapped = new Uint8Array(randomBytes(113));
+  const wanted = keyChangeEvent(
+    '111:222',
+    'wanted-token',
+    '2',
+    new Map([['111', wrapped]]),
+  );
+
+  const context = getConversationContext([other, wanted], '111:222', '111');
+  expect(context?.conversationId).toBe('111:222');
+  expect(context?.conversationToken).toBe('wanted-token');
+  expect(context?.keyChange.version).toBe('2');
+  expect(getConversationContext([other], '111:222', '111')).toBeNull();
+});
+
+test('uses the newest key version whatever the page order', () => {
+  const key = () => new Map([['111', new Uint8Array(randomBytes(113))]]);
+  const newer = keyChangeEvent('111:222', 't', '1796206909127', key());
+  const older = keyChangeEvent('111:222', 't', '1796206582604', key());
+
+  expect(
+    getConversationContext([newer, older], '111:222', '111')?.keyChange.version,
+  ).toBe('1796206909127');
+  expect(
+    getConversationContext([older, newer], '111:222', '111')?.keyChange.version,
+  ).toBe('1796206909127');
 });

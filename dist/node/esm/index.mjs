@@ -4185,20 +4185,31 @@ function getKeyChange(event) {
   }
   return { version, wrappedKeysByUser };
 }
-function getConversationContext(encodedEvents, senderId) {
-  let conversationId;
+function isNewerVersion(candidate, current) {
+  if (candidate.length !== current.length) {
+    return candidate.length > current.length;
+  }
+  return candidate > current;
+}
+function getConversationContext(encodedEvents, conversationId, senderId) {
   let conversationToken;
   let keyChange = null;
   for (const encoded of encodedEvents) {
     const event = decodeMessageEvent(encoded);
-    conversationId ?? (conversationId = getString(event, 4));
+    if (getString(event, 4) !== conversationId) {
+      continue;
+    }
     conversationToken ?? (conversationToken = getString(event, 5));
     const change = getKeyChange(event);
-    if (change && change.wrappedKeysByUser.has(senderId)) {
-      keyChange = change;
+    if (!change || !change.wrappedKeysByUser.has(senderId)) {
+      continue;
     }
+    if (keyChange && !isNewerVersion(change.version, keyChange.version)) {
+      continue;
+    }
+    keyChange = change;
   }
-  if (!conversationId || !conversationToken || !keyChange) {
+  if (!conversationToken || !keyChange) {
     return null;
   }
   return { conversationId, conversationToken, keyChange };
@@ -4465,7 +4476,7 @@ async function sendXChatDM(params, auth) {
     throw pageRes.err;
   }
   const events = pageRes.value?.data?.get_conversation_page?.encoded_message_events;
-  const context = events && getConversationContext(events, session.userId);
+  const context = events && getConversationContext(events, params.conversationId, session.userId);
   if (!context) {
     return null;
   }

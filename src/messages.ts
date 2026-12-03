@@ -346,7 +346,9 @@ export async function sendXChatDM(
 
   const events =
     pageRes.value?.data?.get_conversation_page?.encoded_message_events;
-  const context = events && getConversationContext(events, session.userId);
+  const context =
+    events &&
+    getConversationContext(events, params.conversationId, session.userId);
   if (!context) {
     return null;
   }
